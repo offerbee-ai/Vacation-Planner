@@ -17,7 +17,8 @@ type categorySearcher interface {
 // to next.
 //
 // Keyword (brand) searches stay on next because Nearby Search (New) has no keyword
-// parameter. Any error from the new API falls back to next for that search, so a
+// parameter. So do eatery searches at price level 3 or 4, which the legacy request
+// narrows with MinPrice and MaxPrice: the new API has no price filter. Any error from the new API falls back to next for that search, so a
 // revoked key or a disabled API costs the saving, not the feature.
 type PlacesNewRouter struct {
 	next      SearchClient
@@ -30,6 +31,11 @@ func NewPlacesNewRouter(next SearchClient, placesNew categorySearcher) *PlacesNe
 
 func (r *PlacesNewRouter) NearbySearch(ctx context.Context, request *PlaceSearchRequest) ([]POI.Place, error) {
 	if request.Keyword != "" {
+		return r.next.NearbySearch(ctx, request)
+	}
+	if POI.PriceyEatery(request.PlaceCat, request.PriceLevel) {
+		// The trip planner keeps only places at exactly this price level. Unfiltered,
+		// the new API's 20 most popular results per type would mostly be discarded.
 		return r.next.NearbySearch(ctx, request)
 	}
 

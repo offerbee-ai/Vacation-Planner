@@ -64,6 +64,55 @@ func TestPlacesNewRouterKeepsKeywordSearchOnLegacy(t *testing.T) {
 	}
 }
 
+// The legacy request pins MinPrice and MaxPrice for an eatery search at price
+// level 3 or 4, and the trip planner then keeps only places at that exact level.
+// Nearby Search (New) has no price filter: its 20 most popular results per type
+// would mostly be filtered away, leaving the planner no candidates where expensive
+// restaurants exist.
+func TestPlacesNewRouterKeepsPriceyEaterySearchOnLegacy(t *testing.T) {
+	_ = CreateLogger()
+	for _, priceLevel := range []POI.PriceLevel{POI.PriceLevelThree, POI.PriceLevelFour} {
+		legacy := &stubSearchClient{}
+		placesNew := &stubCategorySearcher{}
+		router := NewPlacesNewRouter(legacy, placesNew)
+		request := categoryRequest()
+		request.PriceLevel = priceLevel
+
+		if _, err := router.NearbySearch(context.Background(), request); err != nil {
+			t.Fatalf("price level %d: NearbySearch: %v", priceLevel, err)
+		}
+		if placesNew.calls != 0 {
+			t.Errorf("price level %d: new client calls = %d, want 0", priceLevel, placesNew.calls)
+		}
+		if legacy.nearbySearchCalls != 1 {
+			t.Errorf("price level %d: legacy NearbySearch calls = %d, want 1", priceLevel, legacy.nearbySearchCalls)
+		}
+	}
+}
+
+// Price only narrows eatery searches, and only from level 3 up, so everything
+// else still moves to the new API whatever price level the request carries.
+func TestPlacesNewRouterSendsUnfilteredPriceLevelsToNewClient(t *testing.T) {
+	_ = CreateLogger()
+	requests := map[string]*PlaceSearchRequest{
+		"eatery at level 2":  {PlaceCat: POI.PlaceCategoryEatery, PriceLevel: POI.PriceLevelTwo},
+		"lodging at level 4": {PlaceCat: POI.PlaceCategoryLodging, PriceLevel: POI.PriceLevelFour},
+	}
+	for name, request := range requests {
+		legacy := &stubSearchClient{}
+		placesNew := &stubCategorySearcher{}
+		router := NewPlacesNewRouter(legacy, placesNew)
+
+		if _, err := router.NearbySearch(context.Background(), request); err != nil {
+			t.Fatalf("%s: NearbySearch: %v", name, err)
+		}
+		if placesNew.calls != 1 || legacy.nearbySearchCalls != 0 {
+			t.Errorf("%s: %d new client calls and %d legacy calls, want 1 and 0",
+				name, placesNew.calls, legacy.nearbySearchCalls)
+		}
+	}
+}
+
 func TestPlacesNewRouterFallsBackToLegacyOnError(t *testing.T) {
 	_ = CreateLogger()
 	legacy := &stubSearchClient{}

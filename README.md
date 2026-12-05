@@ -171,7 +171,8 @@ the search response and so needs no per-place Place Details call.
   project and allowed by its API restrictions.
 
 Brand search (`POST /v1/nearby-places`), place search and geocoding stay on the
-legacy API. Any Places API (New) error falls back to the legacy API for that
+legacy API. So do eatery searches at price level 3 or 4 (trip planning), because
+Nearby Search (New) has no price filter. Any Places API (New) error falls back to the legacy API for that
 search and logs `placesnew: falling back to legacy`.
 
 ## Running with Docker Compose
