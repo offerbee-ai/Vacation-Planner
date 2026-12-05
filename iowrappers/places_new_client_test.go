@@ -359,6 +359,46 @@ func TestPlacesNewNearbySearchKeepsCachedHoursWhenResponseHasNone(t *testing.T) 
 	}
 }
 
+// lateSuccessPlacesNewAPI answers only once the search deadline has passed, as a
+// response that lands right at the edge of the budget does.
+type lateSuccessPlacesNewAPI struct{ places []placesnew.Place }
+
+func (a lateSuccessPlacesNewAPI) SearchNearby(ctx context.Context, _ placesnew.SearchNearbyRequest) ([]placesnew.Place, error) {
+	<-ctx.Done()
+	return a.places, nil
+}
+
+// The search budget bounds the API calls, not the cache lookup that follows. A
+// search that succeeds at the edge of its budget must still gap-fill: the caller
+// upserts whatever is returned, so a skipped lookup blanks the stored hours and
+// photo of every place in the result.
+func TestPlacesNewNearbySearchGapFillsAfterSearchBudgetIsSpent(t *testing.T) {
+	api := lateSuccessPlacesNewAPI{places: []placesnew.Place{newAPIPlace("cached", "lodging", "lodging")}}
+	storedPhoto := POI.PlacePhoto{Reference: "photo-ref", Height: 400, Width: 600}
+	lookup := func(ctx context.Context, _ []string) (map[string]POI.Place, error) {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		return map[string]POI.Place{"cached": {ID: "cached", Photo: storedPhoto}}, nil
+	}
+	client := newPlacesNewClientForTest(api, lookup)
+	client.timeout = 20 * time.Millisecond
+	// Lodging has a single searched type, so no request waits on the semaphore.
+	request := eateryRequest()
+	request.PlaceCat = POI.PlaceCategoryLodging
+
+	places, err := client.NearbySearch(context.Background(), request)
+	if err != nil {
+		t.Fatalf("NearbySearch: %v", err)
+	}
+	if len(places) != 1 {
+		t.Fatalf("len(places) = %d, want 1", len(places))
+	}
+	if places[0].Photo != storedPhoto {
+		t.Errorf("Photo = %+v, want the stored photo: the lookup ran on the spent search context", places[0].Photo)
+	}
+}
+
 func TestPlacesNewNearbySearchSurvivesCacheLookupError(t *testing.T) {
 	api := &fakePlacesNewAPI{results: map[string][]placesnew.Place{
 		"restaurant": {newAPIPlace("r1", "restaurant", "restaurant")},

@@ -103,7 +103,10 @@ func (c *PlacesNewClient) NearbySearch(ctx context.Context, request *PlaceSearch
 	}
 
 	startTime := time.Now()
-	ctx, cancel := context.WithTimeout(ctx, c.timeout)
+	// The budget covers the API calls only. The cache lookup further down runs on the
+	// caller's context: a search that succeeds at the edge of its budget must still
+	// gap-fill, or the caller's upsert blanks the stored fields.
+	searchCtx, cancel := context.WithTimeout(ctx, c.timeout)
 	defer cancel()
 
 	type fetchResult struct {
@@ -120,11 +123,11 @@ func (c *PlacesNewClient) NearbySearch(ctx context.Context, request *PlaceSearch
 			select {
 			case c.sem <- struct{}{}:
 				defer func() { <-c.sem }()
-			case <-ctx.Done():
-				fetched[i].err = ctx.Err()
+			case <-searchCtx.Done():
+				fetched[i].err = searchCtx.Err()
 				return
 			}
-			fetched[i].places, fetched[i].err = c.api.SearchNearby(ctx, c.searchRequest(request, placeType))
+			fetched[i].places, fetched[i].err = c.api.SearchNearby(searchCtx, c.searchRequest(request, placeType))
 		}(i, placeType)
 	}
 	wg.Wait()
