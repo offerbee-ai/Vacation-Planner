@@ -178,6 +178,9 @@ func TestEnablePlacesNewDisabledLeavesSearcherUntouched(t *testing.T) {
 	if s.searcher != SearchClient(stub) {
 		t.Error("a disabled EnablePlacesNew replaced the searcher")
 	}
+	if s.mergeOnWrite {
+		t.Error("a disabled EnablePlacesNew changed how cold searches are written")
+	}
 }
 
 func TestEnablePlacesNewInstallsRouterOverExistingSearcher(t *testing.T) {
@@ -212,6 +215,9 @@ func TestEnablePlacesNewWithoutAnyKeyFailsAndLeavesSearcherUntouched(t *testing.
 	}
 	if s.searcher != SearchClient(stub) {
 		t.Error("a failed EnablePlacesNew replaced the searcher")
+	}
+	if s.mergeOnWrite {
+		t.Error("a failed EnablePlacesNew changed how cold searches are written")
 	}
 }
 

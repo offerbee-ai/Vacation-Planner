@@ -91,11 +91,10 @@ func (s *PoiSearcher) EnablePlacesNew(settings PlacesNewSettings) error {
 		return err
 	}
 
-	var lookup CachedPlaceLookup
-	if s.redisClient != nil {
-		lookup = s.redisClient.CachedPlaces
-	}
-	s.searcher = NewPlacesNewRouter(s.searcher, NewPlacesNewClient(client, lookup))
+	s.searcher = NewPlacesNewRouter(s.searcher, NewPlacesNewClient(client))
+	// Places API (New) results lack the photo and summary an earlier search stored,
+	// so from here on a cold search's write fills those gaps instead of blanking them.
+	s.mergeOnWrite = true
 	Logger.Infow("placesnew: category search enabled", "dedicatedKey", settings.APIKey != "")
 	return nil
 }

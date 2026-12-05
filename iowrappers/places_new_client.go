@@ -69,21 +69,22 @@ type placesNewAPI interface {
 // Unlike the legacy client it needs no Place Details pass: hours, address and the
 // Maps URL arrive in the search response.
 type PlacesNewClient struct {
-	api          placesNewAPI
-	sem          chan struct{}
-	cachedPlaces CachedPlaceLookup
-	timeout      time.Duration
+	api     placesNewAPI
+	sem     chan struct{}
+	timeout time.Duration
 }
 
-// NewPlacesNewClient returns an adapter over api. lookup resolves already-stored
-// records so fields the response lacks are not blanked by the cache's blind
-// upsert; nil disables that.
-func NewPlacesNewClient(api placesNewAPI, lookup CachedPlaceLookup) *PlacesNewClient {
+// NewPlacesNewClient returns an adapter over api.
+//
+// Its results lack fields an earlier search may have stored (photo, summary,
+// sometimes hours). The adapter does not look those up: the caller must persist
+// with RedisClient.MergePlacesAddGeoLocations, which fills the gaps and writes in
+// one transaction. PoiSearcher.EnablePlacesNew arranges that.
+func NewPlacesNewClient(api placesNewAPI) *PlacesNewClient {
 	return &PlacesNewClient{
-		api:          api,
-		sem:          make(chan struct{}, placesNewConcurrency),
-		cachedPlaces: lookup,
-		timeout:      PlacesNewSearchTimeout,
+		api:     api,
+		sem:     make(chan struct{}, placesNewConcurrency),
+		timeout: PlacesNewSearchTimeout,
 	}
 }
 
@@ -103,9 +104,6 @@ func (c *PlacesNewClient) NearbySearch(ctx context.Context, request *PlaceSearch
 	}
 
 	startTime := time.Now()
-	// The budget covers the API calls only. The cache lookup further down runs on the
-	// caller's context: a search that succeeds at the edge of its budget must still
-	// gap-fill, or the caller's upsert blanks the stored fields.
 	searchCtx, cancel := context.WithTimeout(ctx, c.timeout)
 	defer cancel()
 
@@ -165,8 +163,6 @@ func (c *PlacesNewClient) NearbySearch(ctx context.Context, request *PlaceSearch
 		}
 	}
 
-	restoreCachedDetails(places, c.lookupCachedPlaces(ctx, places))
-
 	Logger.Infof("placesnew: nearby search category=%s requests=%d places=%d unresolved=%d unresolvedPrimaryTypes=%v duration=%s",
 		request.PlaceCat, len(placeTypes), len(places), countValues(unresolved), unresolved, time.Since(startTime))
 	return places, nil
@@ -185,25 +181,6 @@ func (c *PlacesNewClient) searchRequest(request *PlaceSearchRequest, placeType P
 		LanguageCode:   placesNewLanguageCode,
 		FieldMask:      PlacesNewNearbyFieldMask,
 	}
-}
-
-// lookupCachedPlaces resolves the stored records for the parsed places in one round
-// trip. A nil lookup or a failed one returns nil: the search still succeeds, it
-// just cannot gap-fill from the cache.
-func (c *PlacesNewClient) lookupCachedPlaces(ctx context.Context, places []POI.Place) map[string]POI.Place {
-	if c.cachedPlaces == nil || len(places) == 0 {
-		return nil
-	}
-	placeIDs := make([]string, 0, len(places))
-	for _, place := range places {
-		placeIDs = append(placeIDs, place.ID)
-	}
-	cached, err := c.cachedPlaces(ctx, placeIDs)
-	if err != nil {
-		Logger.Debugf("placesnew: cached place lookup failed, skipping gap-fill: %v", err)
-		return nil
-	}
-	return cached
 }
 
 // placeFromPlacesNew converts one API result. locationType is the place's own

@@ -44,9 +44,9 @@ func (f *fakePlacesNewAPI) requestCount() int {
 
 // newPlacesNewClientForTest also initializes the package logger, which the adapter
 // writes its per-search line to.
-func newPlacesNewClientForTest(api placesNewAPI, lookup CachedPlaceLookup) *PlacesNewClient {
+func newPlacesNewClientForTest(api placesNewAPI) *PlacesNewClient {
 	_ = CreateLogger()
-	return NewPlacesNewClient(api, lookup)
+	return NewPlacesNewClient(api)
 }
 
 func newAPIPlace(id, primaryType string, types ...string) placesnew.Place {
@@ -80,7 +80,7 @@ func mondayFirstDescriptions() []string {
 
 func TestPlacesNewNearbySearchIssuesOneRequestPerSearchedType(t *testing.T) {
 	api := &fakePlacesNewAPI{}
-	client := newPlacesNewClientForTest(api, nil)
+	client := newPlacesNewClientForTest(api)
 
 	if _, err := client.NearbySearch(context.Background(), eateryRequest()); err != nil {
 		t.Fatalf("NearbySearch: %v", err)
@@ -120,7 +120,7 @@ func TestPlacesNewNearbySearchIssuesOneRequestPerSearchedType(t *testing.T) {
 
 func TestPlacesNewNearbySearchCapsRadiusAtAPIMaximum(t *testing.T) {
 	api := &fakePlacesNewAPI{}
-	client := newPlacesNewClientForTest(api, nil)
+	client := newPlacesNewClientForTest(api)
 	request := eateryRequest()
 	request.Radius = 80000
 
@@ -138,7 +138,7 @@ func TestPlacesNewNearbySearchResolvesNewOnlyPrimaryType(t *testing.T) {
 	api := &fakePlacesNewAPI{results: map[string][]placesnew.Place{
 		"restaurant": {newAPIPlace("taqueria", "mexican_restaurant", "mexican_restaurant", "restaurant", "food")},
 	}}
-	client := newPlacesNewClientForTest(api, nil)
+	client := newPlacesNewClientForTest(api)
 
 	places, err := client.NearbySearch(context.Background(), eateryRequest())
 	if err != nil {
@@ -177,7 +177,7 @@ func TestPlacesNewNearbySearchSkipsUnresolvedAndZeroRatingPlaces(t *testing.T) {
 			newAPIPlace("kept", "restaurant", "restaurant"),
 		},
 	}}
-	client := newPlacesNewClientForTest(api, nil)
+	client := newPlacesNewClientForTest(api)
 
 	places, err := client.NearbySearch(context.Background(), eateryRequest())
 	if err != nil {
@@ -194,7 +194,7 @@ func TestPlacesNewNearbySearchDedupesAcrossTypes(t *testing.T) {
 		"cafe":       {shared},
 		"restaurant": {shared, newAPIPlace("only-restaurant", "restaurant", "restaurant")},
 	}}
-	client := newPlacesNewClientForTest(api, nil)
+	client := newPlacesNewClientForTest(api)
 
 	places, err := client.NearbySearch(context.Background(), eateryRequest())
 	if err != nil {
@@ -214,7 +214,7 @@ func TestPlacesNewNearbySearchFailsWholeSearchWhenOneTypeFails(t *testing.T) {
 		},
 		errs: map[string]error{"bakery": errors.New("boom")},
 	}
-	client := newPlacesNewClientForTest(api, nil)
+	client := newPlacesNewClientForTest(api)
 
 	places, err := client.NearbySearch(context.Background(), eateryRequest())
 	if err == nil {
@@ -227,7 +227,7 @@ func TestPlacesNewNearbySearchFailsWholeSearchWhenOneTypeFails(t *testing.T) {
 
 func TestPlacesNewNearbySearchRejectsKeywordRequests(t *testing.T) {
 	api := &fakePlacesNewAPI{}
-	client := newPlacesNewClientForTest(api, nil)
+	client := newPlacesNewClientForTest(api)
 	request := eateryRequest()
 	request.Keyword = "Starbucks"
 
@@ -241,7 +241,7 @@ func TestPlacesNewNearbySearchRejectsKeywordRequests(t *testing.T) {
 
 func TestPlacesNewNearbySearchRejectsCategoryWithoutSearchedTypes(t *testing.T) {
 	api := &fakePlacesNewAPI{}
-	client := newPlacesNewClientForTest(api, nil)
+	client := newPlacesNewClientForTest(api)
 	request := eateryRequest()
 	request.PlaceCat = POI.PlaceCategory("NoSuchCategory")
 
@@ -272,7 +272,7 @@ func TestPlacesNewNearbySearchMapsFields(t *testing.T) {
 		},
 	}
 	api := &fakePlacesNewAPI{results: map[string][]placesnew.Place{"restaurant": {full}}}
-	client := newPlacesNewClientForTest(api, nil)
+	client := newPlacesNewClientForTest(api)
 
 	places, err := client.NearbySearch(context.Background(), eateryRequest())
 	if err != nil {
@@ -320,100 +320,6 @@ func TestPlacesNewNearbySearchMapsFields(t *testing.T) {
 	}
 	if place.LastUpdatedAt == "" {
 		t.Error("LastUpdatedAt is empty")
-	}
-}
-
-func TestPlacesNewNearbySearchKeepsCachedHoursWhenResponseHasNone(t *testing.T) {
-	api := &fakePlacesNewAPI{results: map[string][]placesnew.Place{
-		"restaurant": {newAPIPlace("cached", "restaurant", "restaurant")},
-	}}
-	storedHours := [7]string{
-		"Monday: 7:00 AM – 3:00 PM", "Tuesday: 7:00 AM – 3:00 PM", "Wednesday: 7:00 AM – 3:00 PM",
-		"Thursday: 7:00 AM – 3:00 PM", "Friday: 7:00 AM – 3:00 PM", "Saturday: Closed", "Sunday: Closed",
-	}
-	storedPhoto := POI.PlacePhoto{Reference: "photo-ref", Height: 400, Width: 600}
-	var lookedUp []string
-	lookup := func(_ context.Context, ids []string) (map[string]POI.Place, error) {
-		lookedUp = append(lookedUp, ids...)
-		return map[string]POI.Place{
-			"cached": {ID: "cached", Hours: storedHours, Photo: storedPhoto},
-		}, nil
-	}
-	client := newPlacesNewClientForTest(api, lookup)
-
-	places, err := client.NearbySearch(context.Background(), eateryRequest())
-	if err != nil {
-		t.Fatalf("NearbySearch: %v", err)
-	}
-	if len(places) != 1 {
-		t.Fatalf("len(places) = %d, want 1", len(places))
-	}
-	if !reflect.DeepEqual(lookedUp, []string{"cached"}) {
-		t.Errorf("lookup was asked for %v, want [cached]", lookedUp)
-	}
-	if places[0].Hours != storedHours {
-		t.Errorf("Hours = %v, want the stored hours", places[0].Hours)
-	}
-	if places[0].Photo != storedPhoto {
-		t.Errorf("Photo = %+v, want the stored photo", places[0].Photo)
-	}
-}
-
-// lateSuccessPlacesNewAPI answers only once the search deadline has passed, as a
-// response that lands right at the edge of the budget does.
-type lateSuccessPlacesNewAPI struct{ places []placesnew.Place }
-
-func (a lateSuccessPlacesNewAPI) SearchNearby(ctx context.Context, _ placesnew.SearchNearbyRequest) ([]placesnew.Place, error) {
-	<-ctx.Done()
-	return a.places, nil
-}
-
-// The search budget bounds the API calls, not the cache lookup that follows. A
-// search that succeeds at the edge of its budget must still gap-fill: the caller
-// upserts whatever is returned, so a skipped lookup blanks the stored hours and
-// photo of every place in the result.
-func TestPlacesNewNearbySearchGapFillsAfterSearchBudgetIsSpent(t *testing.T) {
-	api := lateSuccessPlacesNewAPI{places: []placesnew.Place{newAPIPlace("cached", "lodging", "lodging")}}
-	storedPhoto := POI.PlacePhoto{Reference: "photo-ref", Height: 400, Width: 600}
-	lookup := func(ctx context.Context, _ []string) (map[string]POI.Place, error) {
-		if err := ctx.Err(); err != nil {
-			return nil, err
-		}
-		return map[string]POI.Place{"cached": {ID: "cached", Photo: storedPhoto}}, nil
-	}
-	client := newPlacesNewClientForTest(api, lookup)
-	client.timeout = 20 * time.Millisecond
-	// Lodging has a single searched type, so no request waits on the semaphore.
-	request := eateryRequest()
-	request.PlaceCat = POI.PlaceCategoryLodging
-
-	places, err := client.NearbySearch(context.Background(), request)
-	if err != nil {
-		t.Fatalf("NearbySearch: %v", err)
-	}
-	if len(places) != 1 {
-		t.Fatalf("len(places) = %d, want 1", len(places))
-	}
-	if places[0].Photo != storedPhoto {
-		t.Errorf("Photo = %+v, want the stored photo: the lookup ran on the spent search context", places[0].Photo)
-	}
-}
-
-func TestPlacesNewNearbySearchSurvivesCacheLookupError(t *testing.T) {
-	api := &fakePlacesNewAPI{results: map[string][]placesnew.Place{
-		"restaurant": {newAPIPlace("r1", "restaurant", "restaurant")},
-	}}
-	lookup := func(context.Context, []string) (map[string]POI.Place, error) {
-		return nil, errors.New("redis down")
-	}
-	client := newPlacesNewClientForTest(api, lookup)
-
-	places, err := client.NearbySearch(context.Background(), eateryRequest())
-	if err != nil {
-		t.Fatalf("NearbySearch: %v, want the search to succeed without the cache", err)
-	}
-	if got := placeIDs(places); !reflect.DeepEqual(got, []string{"r1"}) {
-		t.Errorf("place IDs = %v, want [r1]", got)
 	}
 }
 
@@ -531,7 +437,7 @@ func (blockingPlacesNewAPI) SearchNearby(ctx context.Context, _ placesnew.Search
 }
 
 func TestPlacesNewNearbySearchGivesUpWithinItsOwnBudget(t *testing.T) {
-	client := newPlacesNewClientForTest(blockingPlacesNewAPI{}, nil)
+	client := newPlacesNewClientForTest(blockingPlacesNewAPI{})
 	client.timeout = 30 * time.Millisecond
 
 	start := time.Now()
@@ -560,7 +466,7 @@ func TestPlacesNewSearchTimeoutLeavesRoomForLegacyFallback(t *testing.T) {
 		t.Errorf("new attempt (%s) + legacy fallback (%s) = %s, want under the caller's %s",
 			PlacesNewSearchTimeout, GoogleMapsSearchTimeout, total, callerBudget)
 	}
-	if got := NewPlacesNewClient(&fakePlacesNewAPI{}, nil).timeout; got != PlacesNewSearchTimeout {
+	if got := NewPlacesNewClient(&fakePlacesNewAPI{}).timeout; got != PlacesNewSearchTimeout {
 		t.Errorf("default timeout = %s, want PlacesNewSearchTimeout (%s)", got, PlacesNewSearchTimeout)
 	}
 }
@@ -596,7 +502,7 @@ func TestPlacesNewOnlyOpenPlacesAreServed(t *testing.T) {
 	want := []string{"no-status-at-threshold", "no-status-popular", "open", "unspecified-popular"}
 
 	api := &fakePlacesNewAPI{results: map[string][]placesnew.Place{"restaurant": results}}
-	client := newPlacesNewClientForTest(api, s.redisClient.CachedPlaces)
+	client := newPlacesNewClientForTest(api)
 	request := eateryRequest()
 
 	found, err := client.NearbySearch(ctx, request)

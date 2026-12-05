@@ -48,6 +48,10 @@ type PoiSearcher struct {
 	// geocoding or nearby search — those go through searcher.
 	mapsClient  *MapsClient
 	redisClient *RedisClient
+	// mergeOnWrite makes a cold category search complete its results from the
+	// stored records, and write them, in one Redis transaction. EnablePlacesNew
+	// sets it: Places API (New) results lack fields an earlier search stored.
+	mergeOnWrite bool
 }
 
 // GeocodeQuery can also be used as the result of reverse geocoding
@@ -372,7 +376,15 @@ func (s *PoiSearcher) searchPlacesWithMaps(ctx context.Context, req *PlaceSearch
 }
 
 func (s *PoiSearcher) UpdateRedis(context context.Context, places []POI.Place) {
-	s.redisClient.SetPlacesAddGeoLocations(context, places)
+	if s.mergeOnWrite {
+		// Completes places in place. On failure nothing was written for the failed
+		// batch, which costs a cache miss rather than a damaged record.
+		if err := s.redisClient.MergePlacesAddGeoLocations(context, places); err != nil {
+			Logger.Error(err)
+		}
+	} else {
+		s.redisClient.SetPlacesAddGeoLocations(context, places)
+	}
 	requestId := context.Value(ContextRequestIdKey)
 	Logger.Debugf("[request_id: %s]Redis update complete", requestId)
 }
