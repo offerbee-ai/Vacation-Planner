@@ -513,7 +513,11 @@ func TestPlacesNewOnlyOpenPlacesAreServed(t *testing.T) {
 		t.Fatalf("adapter returned %d places, want all %d so closures are persisted", len(found), len(results))
 	}
 
-	served := placeIDs(s.persistAndFilterSearchResults(ctx, request, found))
+	persisted, err := s.persistAndFilterSearchResults(ctx, request, found)
+	if err != nil {
+		t.Fatalf("persistAndFilterSearchResults: %v", err)
+	}
+	served := placeIDs(persisted)
 	sort.Strings(served)
 	if !reflect.DeepEqual(served, want) {
 		t.Errorf("cold search served %v, want %v", served, want)

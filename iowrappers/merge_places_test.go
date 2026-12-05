@@ -221,7 +221,10 @@ func TestEnablePlacesNewMakesColdSearchWritesMerge(t *testing.T) {
 	s.redisClient.SetPlacesAddGeoLocations(ctx, []POI.Place{stored})
 
 	request := &PlaceSearchRequest{PlaceCat: POI.PlaceCategoryEatery, Location: stored.Location}
-	served := s.persistAndFilterSearchResults(ctx, request, []POI.Place{restaurantPlace("p1")})
+	served, err := s.persistAndFilterSearchResults(ctx, request, []POI.Place{restaurantPlace("p1")})
+	if err != nil {
+		t.Fatalf("persistAndFilterSearchResults: %v", err)
+	}
 
 	got, ok := readStoredPlace(t, s.redisClient, "p1")
 	if !ok {
@@ -232,5 +235,72 @@ func TestEnablePlacesNewMakesColdSearchWritesMerge(t *testing.T) {
 	}
 	if len(served) != 1 || served[0].Photo != stored.Photo {
 		t.Errorf("served = %+v, want p1 completed from the stored record", served)
+	}
+}
+
+// foundPlacesSearchClient is a provider whose nearby search always finds places.
+type foundPlacesSearchClient struct {
+	stubSearchClient
+	places []POI.Place
+}
+
+func (s *foundPlacesSearchClient) NearbySearch(context.Context, *PlaceSearchRequest) ([]POI.Place, error) {
+	s.nearbySearchCalls++
+	return append([]POI.Place(nil), s.places...), nil
+}
+
+// A cell is stamped fresh so later requests are served from the cache. If the
+// results never reached the cache, a stamp would serve an empty or stale bucket
+// for the whole refresh window, so the cell stays unstamped and the next request
+// searches again. The places already paid for are still served.
+func TestNearbySearchLeavesTheCellUnstampedWhenTheMergedWriteFails(t *testing.T) {
+	s, ctx := newAddSearchedPlaceFixture(t)
+	provider := &foundPlacesSearchClient{places: []POI.Place{restaurantPlace("p1")}}
+	s.searcher = provider
+	s.mergeOnWrite = true
+
+	hook := &mgetHook{}
+	hook.fail.Store(true)
+	s.redisClient.Get().AddHook(hook)
+
+	newRequest := func() *PlaceSearchRequest {
+		return &PlaceSearchRequest{
+			PlaceCat: POI.PlaceCategoryEatery,
+			Location: POI.Location{City: "Testville", Latitude: 37.4, Longitude: -122.1},
+			Radius:   2000,
+		}
+	}
+
+	served, err := s.NearbySearch(ctx, newRequest())
+	if err != nil {
+		t.Fatalf("NearbySearch: %v", err)
+	}
+	if len(served) != 1 || served[0].ID != "p1" {
+		t.Errorf("served = %+v, want the place the search found", served)
+	}
+	if _, miss := s.redisClient.GetMapsLastSearchTime(ctx, 37.4, -122.1, POI.PlaceCategoryEatery, newRequest().PriceLevel); miss == nil {
+		t.Error("the cell was stamped fresh although its places were not written")
+	}
+
+	hook.fail.Store(false)
+	if _, err := s.NearbySearch(ctx, newRequest()); err != nil {
+		t.Fatalf("second NearbySearch: %v", err)
+	}
+	if provider.nearbySearchCalls != 2 {
+		t.Errorf("provider searched %d times, want 2: the unstamped cell must be searched again", provider.nearbySearchCalls)
+	}
+	if _, ok := readStoredPlace(t, s.redisClient, "p1"); !ok {
+		t.Error("p1 was not stored by the retried search")
+	}
+
+	served, err = s.NearbySearch(ctx, newRequest())
+	if err != nil {
+		t.Fatalf("third NearbySearch: %v", err)
+	}
+	if provider.nearbySearchCalls != 2 {
+		t.Errorf("provider searched %d times, want 2: a stored and stamped cell is served from the cache", provider.nearbySearchCalls)
+	}
+	if len(served) != 1 || served[0].ID != "p1" {
+		t.Errorf("served from cache = %+v, want p1", served)
 	}
 }
