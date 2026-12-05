@@ -47,13 +47,19 @@ const (
 )
 
 // ErrPlacesNewNeedsPaging reports a search the API answered but only paging could
-// complete: it found fewer places of the category than the request's minimum, and
-// at least one searched type returned a full page, so more of that type exist.
+// complete: it returned fewer results than the request's minimum, and at least one
+// searched type returned a full page, so more of that type exist.
 //
 // Nearby Search (New) cannot page and the legacy client can, so the router hands
 // such a search to legacy. Returning the short answer instead would have the
 // caller stamp it fresh and hide the remaining places for the refresh window. The
 // room left in other types' pages does not help: each type has its own limit.
+//
+// Results are counted the way the legacy client counts them when it decides
+// whether to fetch another page: every result returned, before deduplication and
+// before closed, unrated or off-category places are dropped. Counting only what
+// can be served would hand over searches legacy would not page either, and buy
+// the same page twice.
 //
 // A short answer with no full page is not this error. The API then returned
 // everything in range, and paging would find nothing more.
@@ -156,8 +162,9 @@ func (c *PlacesNewClient) NearbySearch(ctx context.Context, request *PlaceSearch
 	seen := make(map[string]bool)
 	unresolved := make(map[string]int)
 	var fullPageTypes []POI.LocationType
-	inCategory := 0
+	returned := 0
 	for i := range placeTypes {
+		returned += len(fetched[i].places)
 		if len(fetched[i].places) >= placesNewMaxResultCount {
 			fullPageTypes = append(fullPageTypes, placeTypes[i])
 		}
@@ -179,16 +186,12 @@ func (c *PlacesNewClient) NearbySearch(ctx context.Context, request *PlaceSearch
 				continue
 			}
 			places = append(places, placeFromPlacesNew(result, locationType))
-			// Only a place of the requested category can be served for it.
-			if category, ok := POI.GetPlaceCategory(locationType); ok && category == request.PlaceCat {
-				inCategory++
-			}
 		}
 	}
 
-	if uint(inCategory) < request.MinNumResults && len(fullPageTypes) > 0 {
-		return nil, fmt.Errorf("placesnew: category %s has %d of the %d places asked for and place types %v returned a full page: %w",
-			request.PlaceCat, inCategory, request.MinNumResults, fullPageTypes, ErrPlacesNewNeedsPaging)
+	if uint(returned) < request.MinNumResults && len(fullPageTypes) > 0 {
+		return nil, fmt.Errorf("placesnew: category %s returned %d results of the %d asked for and place types %v returned a full page: %w",
+			request.PlaceCat, returned, request.MinNumResults, fullPageTypes, ErrPlacesNewNeedsPaging)
 	}
 
 	Logger.Infof("placesnew: nearby search category=%s requests=%d places=%d unresolved=%d unresolvedPrimaryTypes=%v duration=%s",

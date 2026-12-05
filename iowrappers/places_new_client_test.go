@@ -615,16 +615,28 @@ func TestPlacesNewNearbySearchAnswersWhenFullPagesMeetTheMinimum(t *testing.T) {
 	}
 }
 
-// Only places of the requested category can be served for it, so only those count
-// toward the minimum: 20 results of which one is really a restaurant are 19 hotels.
-func TestPlacesNewNearbySearchCountsOnlyTheRequestedCategoryTowardTheMinimum(t *testing.T) {
-	lodging := apiPlaces("hotel", "lodging", placesNewMaxResultCount-1)
-	lodging = append(lodging, newAPIPlace("diner-with-rooms", "restaurant", "restaurant", "lodging"))
+// The minimum is counted the way the legacy client counts it: every result the
+// API returned, before any is dropped. Handing a search to legacy only helps when
+// legacy would fetch another page, and legacy stops as soon as the raw results
+// reach the minimum. Here a full page of 20 holds a closed hotel, an unrated one
+// and a restaurant with rooms: 17 can be served, but legacy would read the same
+// 20 and stop too, so falling back would buy the same page a second time.
+func TestPlacesNewNearbySearchKeepsASearchTheLegacyClientWouldNotPage(t *testing.T) {
+	lodging := apiPlaces("hotel", "lodging", placesNewMaxResultCount-3)
+	closed := newAPIPlace("closed-hotel", "lodging", "lodging")
+	closed.BusinessStatus = "CLOSED_PERMANENTLY"
+	unrated := newAPIPlace("unrated-hotel", "lodging", "lodging")
+	unrated.UserRatingCount = 0
+	lodging = append(lodging, closed, unrated, newAPIPlace("diner-with-rooms", "restaurant", "restaurant", "lodging"))
 	api := &fakePlacesNewAPI{results: map[string][]placesnew.Place{"lodging": lodging}}
 	client := newPlacesNewClientForTest(api)
 
 	request := &PlaceSearchRequest{PlaceCat: POI.PlaceCategoryLodging, Radius: 8000, MinNumResults: placesNewMaxResultCount}
-	if _, err := client.NearbySearch(context.Background(), request); !errors.Is(err, ErrPlacesNewNeedsPaging) {
-		t.Fatalf("err = %v, want ErrPlacesNewNeedsPaging", err)
+	places, err := client.NearbySearch(context.Background(), request)
+	if err != nil {
+		t.Fatalf("NearbySearch: %v, want the page served: the legacy client would not page here either", err)
+	}
+	if len(places) != placesNewMaxResultCount-1 {
+		t.Errorf("returned %d places, want %d (all but the unrated one)", len(places), placesNewMaxResultCount-1)
 	}
 }
