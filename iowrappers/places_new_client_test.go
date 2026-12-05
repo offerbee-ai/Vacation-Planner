@@ -524,3 +524,53 @@ func TestPlacesNewSearchTimeoutLeavesRoomForLegacyFallback(t *testing.T) {
 		t.Errorf("default timeout = %s, want PlacesNewSearchTimeout (%s)", got, PlacesNewSearchTimeout)
 	}
 }
+
+// Only a place Google reports as OPERATIONAL may be shown. The adapter passes the
+// business status through untouched and PoiSearcher's default filter does the
+// hiding, so this runs both halves: a closed place, or one with no status at all,
+// must reach neither the response nor a later cache read.
+//
+// A missing status is deliberately NOT promoted to OPERATIONAL here, unlike
+// parseTextSearchResponse: that path serves a place the user picked by name, this
+// one decides which businesses to suggest unprompted, so unknown stays hidden.
+func TestPlacesNewOnlyOperationalPlacesAreServed(t *testing.T) {
+	s, ctx := newAddSearchedPlaceFixture(t)
+	withStatus := func(id, status string) placesnew.Place {
+		place := newAPIPlace(id, "restaurant", "restaurant")
+		place.BusinessStatus = status
+		return place
+	}
+	api := &fakePlacesNewAPI{results: map[string][]placesnew.Place{
+		"restaurant": {
+			withStatus("open", "OPERATIONAL"),
+			withStatus("closed-temporarily", "CLOSED_TEMPORARILY"),
+			withStatus("closed-permanently", "CLOSED_PERMANENTLY"),
+			withStatus("no-status", ""),
+		},
+	}}
+	client := newPlacesNewClientForTest(api, s.redisClient.CachedPlaces)
+	request := eateryRequest()
+
+	found, err := client.NearbySearch(ctx, request)
+	if err != nil {
+		t.Fatalf("NearbySearch: %v", err)
+	}
+	if len(found) != 4 {
+		t.Fatalf("adapter returned %d places, want all 4 so closures are persisted", len(found))
+	}
+
+	served := s.persistAndFilterSearchResults(ctx, request, found)
+	if got := placeIDs(served); !reflect.DeepEqual(got, []string{"open"}) {
+		t.Errorf("cold search served %v, want only [open]", got)
+	}
+
+	readRequest := *request
+	readRequest.MinNumResults = 1
+	fromCache, err := s.redisClient.NearbySearch(ctx, &readRequest)
+	if err != nil {
+		t.Fatalf("RedisClient.NearbySearch: %v", err)
+	}
+	if got := placeIDs(fromCache); !reflect.DeepEqual(got, []string{"open"}) {
+		t.Errorf("cache read served %v, want only [open]", got)
+	}
+}
