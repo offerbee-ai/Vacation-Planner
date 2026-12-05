@@ -345,12 +345,11 @@ func (s *PoiSearcher) addSearchedPlaceToCache(ctx context.Context, placeID strin
 	restoreCachedDetails(places, cached)
 	place = places[0]
 
-	// restoreCachedDetails (iowrappers/nearby_search.go) restores URL/Summary/FormattedAddress/
-	// Address/Hours but deliberately NOT Photo — that helper is shared with the nearby-search
-	// write path and is not being touched here. Do the same gap-fill locally: a text search
-	// result commonly omits photos, and without this a lean re-confirm of an already-cached place
-	// would silently overwrite a real Photo.Reference with the zero value while still reporting
-	// success.
+	// restoreCachedDetails (iowrappers/nearby_search.go) now gap-fills Photo as well, so this is
+	// a second guard rather than the only one. It stays because losing a stored photo here is
+	// silent: a text search result commonly omits photos, and a lean re-confirm of an
+	// already-cached place would overwrite a real Photo.Reference with the zero value while
+	// still reporting success.
 	if place.Photo == (POI.PlacePhoto{}) {
 		if stored, ok := cached[placeID]; ok {
 			place.Photo = stored.Photo
