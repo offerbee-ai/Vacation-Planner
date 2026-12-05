@@ -8,6 +8,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/weihesdlegend/Vacation-planner/POI"
 	"github.com/weihesdlegend/Vacation-planner/placesnew"
@@ -478,5 +479,48 @@ func TestRestoreCachedDetailsFillsMissingPhoto(t *testing.T) {
 	}
 	if places[1].Photo != freshPhoto {
 		t.Errorf("fresh photo = %+v, want it left alone", places[1].Photo)
+	}
+}
+
+// blockingPlacesNewAPI never answers until its context ends, like a hung Google.
+type blockingPlacesNewAPI struct{}
+
+func (blockingPlacesNewAPI) SearchNearby(ctx context.Context, _ placesnew.SearchNearbyRequest) ([]placesnew.Place, error) {
+	<-ctx.Done()
+	return nil, ctx.Err()
+}
+
+func TestPlacesNewNearbySearchGivesUpWithinItsOwnBudget(t *testing.T) {
+	client := newPlacesNewClientForTest(blockingPlacesNewAPI{}, nil)
+	client.timeout = 30 * time.Millisecond
+
+	start := time.Now()
+	places, err := client.NearbySearch(context.Background(), eateryRequest())
+	elapsed := time.Since(start)
+
+	if !errors.Is(err, context.DeadlineExceeded) {
+		t.Errorf("err = %v, want context.DeadlineExceeded", err)
+	}
+	if places != nil {
+		t.Errorf("places = %v, want nil", placeIDs(places))
+	}
+	if elapsed > 2*time.Second {
+		t.Errorf("NearbySearch took %s with a 30ms budget; the caller's context has no deadline, so only the adapter's own budget can end it", elapsed)
+	}
+}
+
+// OfferBee abandons a geo request after 15 seconds (GEO_SERVICE_TIMEOUT_MS). A
+// hung Places API (New) attempt followed by a full legacy search must fit inside
+// that, or a Google brownout turns the fallback into an outage: the caller's
+// cancel aborts the legacy search, nothing is cached, and the next request waits
+// all over again.
+func TestPlacesNewSearchTimeoutLeavesRoomForLegacyFallback(t *testing.T) {
+	const callerBudget = 15 * time.Second
+	if total := PlacesNewSearchTimeout + GoogleMapsSearchTimeout; total >= callerBudget {
+		t.Errorf("new attempt (%s) + legacy fallback (%s) = %s, want under the caller's %s",
+			PlacesNewSearchTimeout, GoogleMapsSearchTimeout, total, callerBudget)
+	}
+	if got := NewPlacesNewClient(&fakePlacesNewAPI{}, nil).timeout; got != PlacesNewSearchTimeout {
+		t.Errorf("default timeout = %s, want PlacesNewSearchTimeout (%s)", got, PlacesNewSearchTimeout)
 	}
 }

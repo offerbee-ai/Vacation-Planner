@@ -25,6 +25,17 @@ const (
 	// legacy client's API semaphore.
 	placesNewConcurrency = 5
 
+	// PlacesNewSearchTimeout bounds one category search on the new API.
+	//
+	// It is deliberately much shorter than GoogleMapsSearchTimeout. A failed
+	// attempt is followed by a full legacy search, and OfferBee abandons a geo
+	// request after 15 seconds: at the legacy 10 seconds a hung Places API (New)
+	// would use up the caller's budget before the fallback could finish, so nothing
+	// would be cached and every request would wait again. A healthy search is a
+	// handful of sub-second calls, five at a time.
+	// TestPlacesNewSearchTimeoutLeavesRoomForLegacyFallback pins the sum.
+	PlacesNewSearchTimeout = 4 * time.Second
+
 	placesNewRankPreference = "POPULARITY"
 	placesNewLanguageCode   = "en"
 )
@@ -55,6 +66,7 @@ type PlacesNewClient struct {
 	api          placesNewAPI
 	sem          chan struct{}
 	cachedPlaces CachedPlaceLookup
+	timeout      time.Duration
 }
 
 // NewPlacesNewClient returns an adapter over api. lookup resolves already-stored
@@ -65,6 +77,7 @@ func NewPlacesNewClient(api placesNewAPI, lookup CachedPlaceLookup) *PlacesNewCl
 		api:          api,
 		sem:          make(chan struct{}, placesNewConcurrency),
 		cachedPlaces: lookup,
+		timeout:      PlacesNewSearchTimeout,
 	}
 }
 
@@ -84,7 +97,7 @@ func (c *PlacesNewClient) NearbySearch(ctx context.Context, request *PlaceSearch
 	}
 
 	startTime := time.Now()
-	ctx, cancel := context.WithTimeout(ctx, GoogleMapsSearchTimeout)
+	ctx, cancel := context.WithTimeout(ctx, c.timeout)
 	defer cancel()
 
 	type fetchResult struct {
