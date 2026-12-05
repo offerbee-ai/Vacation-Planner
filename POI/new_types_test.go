@@ -16,6 +16,10 @@ func TestResolveLegacyLocationType(t *testing.T) {
 		{"lodging beats eatery", "resort_hotel", []string{"restaurant", "resort_hotel", "lodging"}, LocationTypeLodging},
 		{"missing primary", "", []string{"point_of_interest", "bakery", "store"}, LocationTypeBakery},
 		{"order of types is irrelevant", "", []string{"store", "bakery"}, LocationTypeBakery},
+		{"missing primary, alias in types", "", []string{"store", "coffee_shop", "food"}, LocationTypeCafe},
+		{"missing primary, alias is the only match", "", []string{"point_of_interest", "fitness_center"}, LocationTypeGym},
+		{"unmapped primary, alias in types", "donut_shop", []string{"donut_shop", "coffee_shop", "store"}, LocationTypeCafe},
+		{"aliases rank like the type they stand for", "", []string{"fast_food_restaurant", "hotel"}, LocationTypeLodging},
 		{"nothing mapped", "car_wash", []string{"car_wash", "point_of_interest"}, LocationType("")},
 		{"empty", "", nil, LocationType("")},
 	}

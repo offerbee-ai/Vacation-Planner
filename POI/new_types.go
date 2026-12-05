@@ -7,8 +7,8 @@ package POI
 // back to it here rather than widening that map (see the DO NOT ADD note on
 // GetPlaceCategory).
 
-// newTypeAliases maps a Places API (New) primary type that has no legacy
-// namesake to the legacy type that means the same thing.
+// newTypeAliases maps a Places API (New) type that has no legacy namesake to the
+// legacy type that means the same thing.
 var newTypeAliases = map[string]LocationType{
 	"grocery_store":        LocationTypeSupermarket,
 	"coffee_shop":          LocationTypeCafe,
@@ -56,7 +56,8 @@ var legacyTypePriority = []LocationType{
 //
 //  1. primaryType is itself a mapped type.
 //  2. primaryType has an alias in newTypeAliases.
-//  3. The highest-ranked entry of legacyTypePriority present in types.
+//  3. The highest-ranked entry of legacyTypePriority present in types, where a
+//     type with an alias in newTypeAliases counts as that alias.
 func ResolveLegacyLocationType(primaryType string, types []string) LocationType {
 	if _, mapped := GetPlaceCategory(LocationType(primaryType)); mapped {
 		return LocationType(primaryType)
@@ -68,6 +69,11 @@ func ResolveLegacyLocationType(primaryType string, types []string) LocationType 
 	present := make(map[LocationType]bool, len(types))
 	for _, placeType := range types {
 		present[LocationType(placeType)] = true
+		// A new-only type stands for its legacy namesake here too: a coffee_shop
+		// with no usable primary type is a cafe, not whatever weaker tag it carries.
+		if alias, ok := newTypeAliases[placeType]; ok {
+			present[alias] = true
+		}
 	}
 	for _, candidate := range legacyTypePriority {
 		if present[candidate] {
