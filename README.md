@@ -158,6 +158,22 @@ client-supplied ever reaches the shared place cache unclassified.
 * Start (in background) Redis service with `brew services start redis`.
 * Execute `go run main/main.go` to start the server.
 
+### Places API (New)
+
+Category nearby search (`POST /v1/nearby-places-by-category`) can be served from
+Google's Places API (New), which returns opening hours, address and Maps URL in
+the search response and so needs no per-place Place Details call.
+
+* `PLACES_NEW_ENABLED` (default `false`) turns it on. With it off, every search
+  uses the legacy Places API.
+* `PLACES_NEW_API_KEY` is optional. When empty the service reuses
+  `MAPS_CLIENT_API_KEY`, which must then have Places API (New) enabled on its
+  project and allowed by its API restrictions.
+
+Brand search (`POST /v1/nearby-places`), place search and geocoding stay on the
+legacy API. Any Places API (New) error falls back to the legacy API for that
+search and logs `placesnew: falling back to legacy`.
+
 ## Running with Docker Compose
 
 * Use command `docker-compose up -d` to start the containers.

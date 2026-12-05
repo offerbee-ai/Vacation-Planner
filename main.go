@@ -42,6 +42,10 @@ type Config struct {
 		QuotaThreshold    float64 `envconfig:"APPLE_MAPS_QUOTA_THRESHOLD" default:"0.9"`
 		ExternalAllowance int     `envconfig:"APPLE_MAPS_EXTERNAL_ALLOWANCE" default:"0"`
 	}
+	PlacesNew struct {
+		Enabled bool   `envconfig:"PLACES_NEW_ENABLED" default:"false"`
+		APIKey  string `envconfig:"PLACES_NEW_API_KEY"`
+	}
 }
 
 type Configurations struct {
@@ -107,6 +111,10 @@ func RunServer() {
 			PrivateKey:        conf.AppleMaps.PrivateKey,
 			QuotaThreshold:    conf.AppleMaps.QuotaThreshold,
 			ExternalAllowance: conf.AppleMaps.ExternalAllowance,
+		},
+		iowrappers.PlacesNewSettings{
+			Enabled: conf.PlacesNew.Enabled,
+			APIKey:  conf.PlacesNew.APIKey,
 		})
 	svr := myPlanner.SetupRouter(conf.Server.ServerPort)
 

@@ -1,0 +1,95 @@
+package iowrappers
+
+import (
+	"context"
+
+	"github.com/weihesdlegend/Vacation-planner/POI"
+	"github.com/weihesdlegend/Vacation-planner/placesnew"
+)
+
+// categorySearcher is the Places API (New) side of the router; *PlacesNewClient
+// satisfies it.
+type categorySearcher interface {
+	NearbySearch(context.Context, *PlaceSearchRequest) ([]POI.Place, error)
+}
+
+// PlacesNewRouter sends category searches to Places API (New) and everything else
+// to next.
+//
+// Keyword (brand) searches stay on next because Nearby Search (New) has no keyword
+// parameter. Any error from the new API falls back to next for that search, so a
+// revoked key or a disabled API costs the saving, not the feature.
+type PlacesNewRouter struct {
+	next      SearchClient
+	placesNew categorySearcher
+}
+
+func NewPlacesNewRouter(next SearchClient, placesNew categorySearcher) *PlacesNewRouter {
+	return &PlacesNewRouter{next: next, placesNew: placesNew}
+}
+
+func (r *PlacesNewRouter) NearbySearch(ctx context.Context, request *PlaceSearchRequest) ([]POI.Place, error) {
+	if request.Keyword != "" {
+		return r.next.NearbySearch(ctx, request)
+	}
+
+	places, err := r.placesNew.NearbySearch(ctx, request)
+	if err != nil {
+		// A fallback costs the failed attempt plus a legacy search with its Place
+		// Details calls, so a silent one would hide real spend.
+		Logger.Warnw("placesnew: falling back to legacy", "category", request.PlaceCat, "error", err)
+		return r.next.NearbySearch(ctx, request)
+	}
+	// An empty result is an answer, not a failure: nothing of this category is in
+	// range. Falling back would buy the same answer twice.
+	return places, nil
+}
+
+func (r *PlacesNewRouter) Geocode(ctx context.Context, query *GeocodeQuery) (float64, float64, error) {
+	return r.next.Geocode(ctx, query)
+}
+
+func (r *PlacesNewRouter) ReverseGeocode(ctx context.Context, latitude, longitude float64) (*GeocodeQuery, error) {
+	return r.next.ReverseGeocode(ctx, latitude, longitude)
+}
+
+// PlacesNewSettings is the deployment-time configuration for Places API (New).
+type PlacesNewSettings struct {
+	// Enabled is false by default: with it off no Places API (New) code path runs.
+	Enabled bool
+	// APIKey is a key with Places API (New) enabled. Empty means reuse the legacy
+	// Maps key, which works when that key's API restrictions include it.
+	APIKey string
+}
+
+// EnablePlacesNew routes category nearby searches through Places API (New),
+// keeping the current searcher for brand searches, geocoding and as the fallback.
+// It is a no-op when settings.Enabled is false.
+//
+// Call it before EnableAppleMaps so the Apple router wraps this one: Apple then
+// keeps geocoding, and NearbySearch passes through it to here.
+//
+// It returns an error rather than logging and continuing so the caller can
+// decide; the caller in planner.Init deliberately continues on the legacy API.
+func (s *PoiSearcher) EnablePlacesNew(settings PlacesNewSettings) error {
+	if !settings.Enabled {
+		return nil
+	}
+
+	apiKey := settings.APIKey
+	if apiKey == "" && s.mapsClient != nil {
+		apiKey = s.mapsClient.apiKey
+	}
+	client, err := placesnew.New(placesnew.Options{APIKey: apiKey})
+	if err != nil {
+		return err
+	}
+
+	var lookup CachedPlaceLookup
+	if s.redisClient != nil {
+		lookup = s.redisClient.CachedPlaces
+	}
+	s.searcher = NewPlacesNewRouter(s.searcher, NewPlacesNewClient(client, lookup))
+	Logger.Infow("placesnew: category search enabled", "dedicatedKey", settings.APIKey != "")
+	return nil
+}

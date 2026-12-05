@@ -145,7 +145,7 @@ type PlaceDetailsResp struct {
 
 type RequestIdKey string
 
-func (p *MyPlanner) Init(mapsClientApiKey string, redisURL *url.URL, redisStreamName string, configs map[string]interface{}, oauthClientID string, oauthClientSecret string, domain string, geonamesApiKey string, blobBucket string, appleMaps iowrappers.AppleMapsSettings) {
+func (p *MyPlanner) Init(mapsClientApiKey string, redisURL *url.URL, redisStreamName string, configs map[string]interface{}, oauthClientID string, oauthClientSecret string, domain string, geonamesApiKey string, blobBucket string, appleMaps iowrappers.AppleMapsSettings, placesNew iowrappers.PlacesNewSettings) {
 	logger := iowrappers.Logger
 	p.PlanningEvents = make(chan iowrappers.PlanningEvent, jobQueueBufferSize)
 	p.RedisClient = iowrappers.CreateRedisClient(redisURL)
@@ -187,6 +187,12 @@ func (p *MyPlanner) Init(mapsClientApiKey string, redisURL *url.URL, redisStream
 
 	// initialize poi searcher
 	PoiSearcher := iowrappers.CreatePoiSearcher(mapsClientApiKey, redisURL, placeDetailsFields)
+	// Before EnableAppleMaps, so the Apple router wraps this one: Apple keeps
+	// geocoding and passes NearbySearch down to the Places API (New) router.
+	if err := PoiSearcher.EnablePlacesNew(placesNew); err != nil {
+		// Degrade to the legacy Places API. A bad key costs the saving, not the service.
+		logger.Warnf("Places API (New) disabled: %v", err)
+	}
 	if err := PoiSearcher.EnableAppleMaps(appleMaps); err != nil {
 		// Degrade to Google-only. A bad Apple credential costs the quota saving,
 		// not the service.
