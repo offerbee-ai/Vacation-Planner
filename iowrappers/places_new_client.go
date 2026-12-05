@@ -36,6 +36,12 @@ const (
 	// TestPlacesNewSearchTimeoutLeavesRoomForLegacyFallback pins the sum.
 	PlacesNewSearchTimeout = 4 * time.Second
 
+	// A place the API returns with no business status is served only when its
+	// reviews say it is worth showing: at least this rating from at least this many
+	// reviewers. See businessStatusForPlacesNew.
+	placesNewStatuslessMinRating      = 4.0
+	placesNewStatuslessMinRatingCount = 50
+
 	placesNewRankPreference = "POPULARITY"
 	placesNewLanguageCode   = "en"
 )
@@ -213,7 +219,7 @@ func placeFromPlacesNew(result placesnew.Place, locationType POI.LocationType) P
 		result.DisplayName.Text,
 		result.AdrFormatAddress,
 		result.FormattedAddress,
-		result.BusinessStatus,
+		businessStatusForPlacesNew(result),
 		locationType,
 		openingHours,
 		result.ID,
@@ -239,6 +245,25 @@ func placeFromPlacesNew(result placesnew.Place, locationType POI.LocationType) P
 	}
 	place.Types = types
 	return place
+}
+
+// businessStatusForPlacesNew returns the status to store for one API result.
+//
+// Only OPERATIONAL places are served (PoiSearcher and the cache read both filter
+// on it), and a status Google reports is always kept as is: a closed place stays
+// hidden however well reviewed it is. The one case decided here is a place with no
+// status at all. Hiding every such place would drop open businesses, so one that
+// is both well rated and widely reviewed is treated as open; the rest keep their
+// missing status and stay hidden.
+func businessStatusForPlacesNew(result placesnew.Place) string {
+	switch result.BusinessStatus {
+	case "", "BUSINESS_STATUS_UNSPECIFIED":
+		if result.Rating >= placesNewStatuslessMinRating &&
+			result.UserRatingCount >= placesNewStatuslessMinRatingCount {
+			return string(POI.Operational)
+		}
+	}
+	return result.BusinessStatus
 }
 
 var weekdayDescriptionPrefixes = [7]string{

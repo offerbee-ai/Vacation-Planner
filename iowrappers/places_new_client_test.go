@@ -525,29 +525,37 @@ func TestPlacesNewSearchTimeoutLeavesRoomForLegacyFallback(t *testing.T) {
 	}
 }
 
-// Only a place Google reports as OPERATIONAL may be shown. The adapter passes the
-// business status through untouched and PoiSearcher's default filter does the
-// hiding, so this runs both halves: a closed place, or one with no status at all,
-// must reach neither the response nor a later cache read.
+// Only a place that is open may be shown. PoiSearcher's default filter hides
+// everything that is not OPERATIONAL, so this runs the adapter and that filter
+// together, on both the cold-search response and a later cache read.
 //
-// A missing status is deliberately NOT promoted to OPERATIONAL here, unlike
-// parseTextSearchResponse: that path serves a place the user picked by name, this
-// one decides which businesses to suggest unprompted, so unknown stays hidden.
-func TestPlacesNewOnlyOperationalPlacesAreServed(t *testing.T) {
+// A place Google explicitly reports as closed, or not yet open, is never served
+// however well reviewed it is. A place with no status at all is served only when
+// its reviews say it is worth showing: at least placesNewStatuslessMinRating
+// stars from at least placesNewStatuslessMinRatingCount reviewers.
+func TestPlacesNewOnlyOpenPlacesAreServed(t *testing.T) {
 	s, ctx := newAddSearchedPlaceFixture(t)
-	withStatus := func(id, status string) placesnew.Place {
-		place := newAPIPlace(id, "restaurant", "restaurant")
-		place.BusinessStatus = status
-		return place
+	place := func(id, status string, rating float32, ratingCount int) placesnew.Place {
+		result := newAPIPlace(id, "restaurant", "restaurant")
+		result.BusinessStatus = status
+		result.Rating = rating
+		result.UserRatingCount = ratingCount
+		return result
 	}
-	api := &fakePlacesNewAPI{results: map[string][]placesnew.Place{
-		"restaurant": {
-			withStatus("open", "OPERATIONAL"),
-			withStatus("closed-temporarily", "CLOSED_TEMPORARILY"),
-			withStatus("closed-permanently", "CLOSED_PERMANENTLY"),
-			withStatus("no-status", ""),
-		},
-	}}
+	results := []placesnew.Place{
+		place("open", "OPERATIONAL", 3.1, 4),
+		place("closed-temporarily", "CLOSED_TEMPORARILY", 4.8, 2000),
+		place("closed-permanently", "CLOSED_PERMANENTLY", 4.8, 2000),
+		place("future-opening", "FUTURE_OPENING", 4.8, 2000),
+		place("no-status-popular", "", 4.5, 500),
+		place("no-status-at-threshold", "", 4.0, 50),
+		place("unspecified-popular", "BUSINESS_STATUS_UNSPECIFIED", 4.6, 300),
+		place("no-status-few-reviews", "", 4.9, 49),
+		place("no-status-low-rating", "", 3.9, 900),
+	}
+	want := []string{"no-status-at-threshold", "no-status-popular", "open", "unspecified-popular"}
+
+	api := &fakePlacesNewAPI{results: map[string][]placesnew.Place{"restaurant": results}}
 	client := newPlacesNewClientForTest(api, s.redisClient.CachedPlaces)
 	request := eateryRequest()
 
@@ -555,22 +563,27 @@ func TestPlacesNewOnlyOperationalPlacesAreServed(t *testing.T) {
 	if err != nil {
 		t.Fatalf("NearbySearch: %v", err)
 	}
-	if len(found) != 4 {
-		t.Fatalf("adapter returned %d places, want all 4 so closures are persisted", len(found))
+	if len(found) != len(results) {
+		t.Fatalf("adapter returned %d places, want all %d so closures are persisted", len(found), len(results))
 	}
 
-	served := s.persistAndFilterSearchResults(ctx, request, found)
-	if got := placeIDs(served); !reflect.DeepEqual(got, []string{"open"}) {
-		t.Errorf("cold search served %v, want only [open]", got)
+	served := placeIDs(s.persistAndFilterSearchResults(ctx, request, found))
+	sort.Strings(served)
+	if !reflect.DeepEqual(served, want) {
+		t.Errorf("cold search served %v, want %v", served, want)
 	}
 
+	// The cache read looks at a bounded number of nearest candidates, so ask for
+	// enough that every stored place is considered.
 	readRequest := *request
-	readRequest.MinNumResults = 1
-	fromCache, err := s.redisClient.NearbySearch(ctx, &readRequest)
+	readRequest.MinNumResults = uint(len(results))
+	cached, err := s.redisClient.NearbySearch(ctx, &readRequest)
 	if err != nil {
 		t.Fatalf("RedisClient.NearbySearch: %v", err)
 	}
-	if got := placeIDs(fromCache); !reflect.DeepEqual(got, []string{"open"}) {
-		t.Errorf("cache read served %v, want only [open]", got)
+	fromCache := placeIDs(cached)
+	sort.Strings(fromCache)
+	if !reflect.DeepEqual(fromCache, want) {
+		t.Errorf("cache read served %v, want %v", fromCache, want)
 	}
 }
