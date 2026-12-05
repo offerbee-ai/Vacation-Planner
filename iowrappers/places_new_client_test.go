@@ -1,0 +1,482 @@
+package iowrappers
+
+import (
+	"context"
+	"errors"
+	"reflect"
+	"sort"
+	"strings"
+	"sync"
+	"testing"
+
+	"github.com/weihesdlegend/Vacation-planner/POI"
+	"github.com/weihesdlegend/Vacation-planner/placesnew"
+)
+
+// fakePlacesNewAPI records every request and answers per included type.
+type fakePlacesNewAPI struct {
+	mu       sync.Mutex
+	requests []placesnew.SearchNearbyRequest
+	results  map[string][]placesnew.Place
+	errs     map[string]error
+}
+
+func (f *fakePlacesNewAPI) SearchNearby(_ context.Context, req placesnew.SearchNearbyRequest) ([]placesnew.Place, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.requests = append(f.requests, req)
+	if len(req.IncludedTypes) != 1 {
+		return nil, errors.New("fake: expected exactly one included type")
+	}
+	searched := req.IncludedTypes[0]
+	if err := f.errs[searched]; err != nil {
+		return nil, err
+	}
+	return f.results[searched], nil
+}
+
+func (f *fakePlacesNewAPI) requestCount() int {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return len(f.requests)
+}
+
+// newPlacesNewClientForTest also initializes the package logger, which the adapter
+// writes its per-search line to.
+func newPlacesNewClientForTest(api placesNewAPI, lookup CachedPlaceLookup) *PlacesNewClient {
+	_ = CreateLogger()
+	return NewPlacesNewClient(api, lookup)
+}
+
+func newAPIPlace(id, primaryType string, types ...string) placesnew.Place {
+	return placesnew.Place{
+		ID:              id,
+		DisplayName:     placesnew.LocalizedText{Text: "Place " + id, LanguageCode: "en"},
+		Location:        placesnew.LatLng{Latitude: 37.79, Longitude: -122.41},
+		Types:           types,
+		PrimaryType:     primaryType,
+		BusinessStatus:  "OPERATIONAL",
+		Rating:          4.2,
+		UserRatingCount: 50,
+	}
+}
+
+func eateryRequest() *PlaceSearchRequest {
+	return &PlaceSearchRequest{
+		PlaceCat: POI.PlaceCategoryEatery,
+		Location: POI.Location{Latitude: 37.7879, Longitude: -122.4075},
+		Radius:   8000,
+	}
+}
+
+func mondayFirstDescriptions() []string {
+	return []string{
+		"Monday: 9:00 AM – 5:00 PM", "Tuesday: 9:00 AM – 5:00 PM", "Wednesday: 9:00 AM – 5:00 PM",
+		"Thursday: 9:00 AM – 5:00 PM", "Friday: 9:00 AM – 9:00 PM", "Saturday: 10:00 AM – 9:00 PM",
+		"Sunday: Closed",
+	}
+}
+
+func TestPlacesNewNearbySearchIssuesOneRequestPerSearchedType(t *testing.T) {
+	api := &fakePlacesNewAPI{}
+	client := newPlacesNewClientForTest(api, nil)
+
+	if _, err := client.NearbySearch(context.Background(), eateryRequest()); err != nil {
+		t.Fatalf("NearbySearch: %v", err)
+	}
+
+	var searched []string
+	for _, req := range api.requests {
+		if len(req.IncludedTypes) != 1 {
+			t.Fatalf("IncludedTypes = %v, want exactly one type per request", req.IncludedTypes)
+		}
+		searched = append(searched, req.IncludedTypes[0])
+		if req.MaxResultCount != 20 {
+			t.Errorf("%s: MaxResultCount = %d, want 20", req.IncludedTypes[0], req.MaxResultCount)
+		}
+		if req.RankPreference != "POPULARITY" {
+			t.Errorf("%s: RankPreference = %q, want POPULARITY", req.IncludedTypes[0], req.RankPreference)
+		}
+		if req.LanguageCode != "en" {
+			t.Errorf("%s: LanguageCode = %q, want en", req.IncludedTypes[0], req.LanguageCode)
+		}
+		if req.RadiusMeters != 8000 {
+			t.Errorf("%s: RadiusMeters = %v, want 8000", req.IncludedTypes[0], req.RadiusMeters)
+		}
+		if req.Center != (placesnew.LatLng{Latitude: 37.7879, Longitude: -122.4075}) {
+			t.Errorf("%s: Center = %+v", req.IncludedTypes[0], req.Center)
+		}
+		if !reflect.DeepEqual(req.FieldMask, PlacesNewNearbyFieldMask) {
+			t.Errorf("%s: FieldMask = %v, want PlacesNewNearbyFieldMask", req.IncludedTypes[0], req.FieldMask)
+		}
+	}
+	sort.Strings(searched)
+	want := []string{"bakery", "bar", "cafe", "meal_takeaway", "restaurant"}
+	if !reflect.DeepEqual(searched, want) {
+		t.Errorf("searched types = %v, want %v", searched, want)
+	}
+}
+
+func TestPlacesNewNearbySearchCapsRadiusAtAPIMaximum(t *testing.T) {
+	api := &fakePlacesNewAPI{}
+	client := newPlacesNewClientForTest(api, nil)
+	request := eateryRequest()
+	request.Radius = 80000
+
+	if _, err := client.NearbySearch(context.Background(), request); err != nil {
+		t.Fatalf("NearbySearch: %v", err)
+	}
+	for _, req := range api.requests {
+		if req.RadiusMeters != 50000 {
+			t.Errorf("RadiusMeters = %v, want 50000", req.RadiusMeters)
+		}
+	}
+}
+
+func TestPlacesNewNearbySearchResolvesNewOnlyPrimaryType(t *testing.T) {
+	api := &fakePlacesNewAPI{results: map[string][]placesnew.Place{
+		"restaurant": {newAPIPlace("taqueria", "mexican_restaurant", "mexican_restaurant", "restaurant", "food")},
+	}}
+	client := newPlacesNewClientForTest(api, nil)
+
+	places, err := client.NearbySearch(context.Background(), eateryRequest())
+	if err != nil {
+		t.Fatalf("NearbySearch: %v", err)
+	}
+	if len(places) != 1 {
+		t.Fatalf("len(places) = %d, want 1", len(places))
+	}
+	place := places[0]
+	if place.LocationType != POI.LocationTypeRestaurant {
+		t.Errorf("LocationType = %q, want restaurant", place.LocationType)
+	}
+	if len(place.Types) == 0 || place.Types[0] != "restaurant" {
+		t.Errorf("Types = %v, want the resolved type first", place.Types)
+	}
+	wantTypes := []string{"restaurant", "mexican_restaurant", "food"}
+	if !reflect.DeepEqual(place.Types, wantTypes) {
+		t.Errorf("Types = %v, want %v (resolved type first, no duplicates)", place.Types, wantTypes)
+	}
+	kept, ok := POI.ReclassifyForCategory(place, POI.PlaceCategoryEatery)
+	if !ok {
+		t.Fatal("ReclassifyForCategory dropped a restaurant from Eatery")
+	}
+	if kept.LocationType != POI.LocationTypeRestaurant {
+		t.Errorf("reclassified LocationType = %q, want restaurant", kept.LocationType)
+	}
+}
+
+func TestPlacesNewNearbySearchSkipsUnresolvedAndZeroRatingPlaces(t *testing.T) {
+	unrated := newAPIPlace("unrated", "restaurant", "restaurant")
+	unrated.UserRatingCount = 0
+	api := &fakePlacesNewAPI{results: map[string][]placesnew.Place{
+		"restaurant": {
+			newAPIPlace("car-wash", "car_wash", "car_wash"),
+			unrated,
+			newAPIPlace("kept", "restaurant", "restaurant"),
+		},
+	}}
+	client := newPlacesNewClientForTest(api, nil)
+
+	places, err := client.NearbySearch(context.Background(), eateryRequest())
+	if err != nil {
+		t.Fatalf("NearbySearch: %v", err)
+	}
+	if got := placeIDs(places); !reflect.DeepEqual(got, []string{"kept"}) {
+		t.Errorf("place IDs = %v, want [kept]", got)
+	}
+}
+
+func TestPlacesNewNearbySearchDedupesAcrossTypes(t *testing.T) {
+	shared := newAPIPlace("shared", "cafe", "cafe", "restaurant")
+	api := &fakePlacesNewAPI{results: map[string][]placesnew.Place{
+		"cafe":       {shared},
+		"restaurant": {shared, newAPIPlace("only-restaurant", "restaurant", "restaurant")},
+	}}
+	client := newPlacesNewClientForTest(api, nil)
+
+	places, err := client.NearbySearch(context.Background(), eateryRequest())
+	if err != nil {
+		t.Fatalf("NearbySearch: %v", err)
+	}
+	// GetPlaceTypes(Eatery) lists cafe before restaurant, so the shared place keeps
+	// its position from the cafe response.
+	if got := placeIDs(places); !reflect.DeepEqual(got, []string{"shared", "only-restaurant"}) {
+		t.Errorf("place IDs = %v, want [shared only-restaurant]", got)
+	}
+}
+
+func TestPlacesNewNearbySearchFailsWholeSearchWhenOneTypeFails(t *testing.T) {
+	api := &fakePlacesNewAPI{
+		results: map[string][]placesnew.Place{
+			"restaurant": {newAPIPlace("r1", "restaurant", "restaurant")},
+		},
+		errs: map[string]error{"bakery": errors.New("boom")},
+	}
+	client := newPlacesNewClientForTest(api, nil)
+
+	places, err := client.NearbySearch(context.Background(), eateryRequest())
+	if err == nil {
+		t.Fatal("err = nil, want an error when one searched type fails")
+	}
+	if places != nil {
+		t.Errorf("places = %v, want nil so a partial result is never cached", placeIDs(places))
+	}
+}
+
+func TestPlacesNewNearbySearchRejectsKeywordRequests(t *testing.T) {
+	api := &fakePlacesNewAPI{}
+	client := newPlacesNewClientForTest(api, nil)
+	request := eateryRequest()
+	request.Keyword = "Starbucks"
+
+	if _, err := client.NearbySearch(context.Background(), request); err == nil {
+		t.Error("err = nil, want an error for a keyword request")
+	}
+	if got := api.requestCount(); got != 0 {
+		t.Errorf("API received %d requests, want 0", got)
+	}
+}
+
+func TestPlacesNewNearbySearchRejectsCategoryWithoutSearchedTypes(t *testing.T) {
+	api := &fakePlacesNewAPI{}
+	client := newPlacesNewClientForTest(api, nil)
+	request := eateryRequest()
+	request.PlaceCat = POI.PlaceCategory("NoSuchCategory")
+
+	if _, err := client.NearbySearch(context.Background(), request); err == nil {
+		t.Error("err = nil, want an error for a category with no searched types")
+	}
+	if got := api.requestCount(); got != 0 {
+		t.Errorf("API received %d requests, want 0", got)
+	}
+}
+
+func TestPlacesNewNearbySearchMapsFields(t *testing.T) {
+	full := placesnew.Place{
+		ID:               "full",
+		DisplayName:      placesnew.LocalizedText{Text: "Tacos El Primo", LanguageCode: "en"},
+		Location:         placesnew.LatLng{Latitude: 37.79, Longitude: -122.41},
+		Types:            []string{"restaurant", "food"},
+		PrimaryType:      "restaurant",
+		BusinessStatus:   "OPERATIONAL",
+		FormattedAddress: "1 Main St, San Francisco, CA 94105, USA",
+		AdrFormatAddress: `<span class="street-address">1 Main St</span>, <span class="locality">San Francisco</span>, <span class="region">CA</span> <span class="postal-code">94105</span>, <span class="country-name">USA</span>`,
+		GoogleMapsURI:    "https://maps.google.com/?cid=1",
+		Rating:           4.5,
+		UserRatingCount:  321,
+		PriceLevel:       "PRICE_LEVEL_MODERATE",
+		RegularOpeningHours: &placesnew.OpeningHours{
+			WeekdayDescriptions: mondayFirstDescriptions(),
+		},
+	}
+	api := &fakePlacesNewAPI{results: map[string][]placesnew.Place{"restaurant": {full}}}
+	client := newPlacesNewClientForTest(api, nil)
+
+	places, err := client.NearbySearch(context.Background(), eateryRequest())
+	if err != nil {
+		t.Fatalf("NearbySearch: %v", err)
+	}
+	if len(places) != 1 {
+		t.Fatalf("len(places) = %d, want 1", len(places))
+	}
+	place := places[0]
+	if place.ID != "full" {
+		t.Errorf("ID = %q", place.ID)
+	}
+	if place.Name != "Tacos El Primo" {
+		t.Errorf("Name = %q", place.Name)
+	}
+	if place.FormattedAddress != "1 Main St, San Francisco, CA 94105, USA" {
+		t.Errorf("FormattedAddress = %q", place.FormattedAddress)
+	}
+	if place.Address.Locality != "San Francisco" || place.Address.PostalCode != "94105" {
+		t.Errorf("Address = %+v, want the adr micro-format parsed", place.Address)
+	}
+	if place.URL != "https://maps.google.com/?cid=1" {
+		t.Errorf("URL = %q", place.URL)
+	}
+	if place.Rating != 4.5 {
+		t.Errorf("Rating = %v", place.Rating)
+	}
+	if place.UserRatingsTotal != 321 {
+		t.Errorf("UserRatingsTotal = %d", place.UserRatingsTotal)
+	}
+	if place.Location.Latitude != 37.79 || place.Location.Longitude != -122.41 {
+		t.Errorf("Location = %+v", place.Location)
+	}
+	if place.Status != POI.Operational {
+		t.Errorf("Status = %q, want OPERATIONAL", place.Status)
+	}
+	if place.PriceLevel != 2 {
+		t.Errorf("PriceLevel = %d, want 2", place.PriceLevel)
+	}
+	if !strings.HasPrefix(place.Hours[0], "Monday:") || !strings.HasPrefix(place.Hours[6], "Sunday:") {
+		t.Errorf("Hours = %v, want Monday first and Sunday last", place.Hours)
+	}
+	if place.Photo != (POI.PlacePhoto{}) {
+		t.Errorf("Photo = %+v, want empty: the new path requests no photos", place.Photo)
+	}
+	if place.LastUpdatedAt == "" {
+		t.Error("LastUpdatedAt is empty")
+	}
+}
+
+func TestPlacesNewNearbySearchKeepsCachedHoursWhenResponseHasNone(t *testing.T) {
+	api := &fakePlacesNewAPI{results: map[string][]placesnew.Place{
+		"restaurant": {newAPIPlace("cached", "restaurant", "restaurant")},
+	}}
+	storedHours := [7]string{
+		"Monday: 7:00 AM – 3:00 PM", "Tuesday: 7:00 AM – 3:00 PM", "Wednesday: 7:00 AM – 3:00 PM",
+		"Thursday: 7:00 AM – 3:00 PM", "Friday: 7:00 AM – 3:00 PM", "Saturday: Closed", "Sunday: Closed",
+	}
+	storedPhoto := POI.PlacePhoto{Reference: "photo-ref", Height: 400, Width: 600}
+	var lookedUp []string
+	lookup := func(_ context.Context, ids []string) (map[string]POI.Place, error) {
+		lookedUp = append(lookedUp, ids...)
+		return map[string]POI.Place{
+			"cached": {ID: "cached", Hours: storedHours, Photo: storedPhoto},
+		}, nil
+	}
+	client := newPlacesNewClientForTest(api, lookup)
+
+	places, err := client.NearbySearch(context.Background(), eateryRequest())
+	if err != nil {
+		t.Fatalf("NearbySearch: %v", err)
+	}
+	if len(places) != 1 {
+		t.Fatalf("len(places) = %d, want 1", len(places))
+	}
+	if !reflect.DeepEqual(lookedUp, []string{"cached"}) {
+		t.Errorf("lookup was asked for %v, want [cached]", lookedUp)
+	}
+	if places[0].Hours != storedHours {
+		t.Errorf("Hours = %v, want the stored hours", places[0].Hours)
+	}
+	if places[0].Photo != storedPhoto {
+		t.Errorf("Photo = %+v, want the stored photo", places[0].Photo)
+	}
+}
+
+func TestPlacesNewNearbySearchSurvivesCacheLookupError(t *testing.T) {
+	api := &fakePlacesNewAPI{results: map[string][]placesnew.Place{
+		"restaurant": {newAPIPlace("r1", "restaurant", "restaurant")},
+	}}
+	lookup := func(context.Context, []string) (map[string]POI.Place, error) {
+		return nil, errors.New("redis down")
+	}
+	client := newPlacesNewClientForTest(api, lookup)
+
+	places, err := client.NearbySearch(context.Background(), eateryRequest())
+	if err != nil {
+		t.Fatalf("NearbySearch: %v, want the search to succeed without the cache", err)
+	}
+	if got := placeIDs(places); !reflect.DeepEqual(got, []string{"r1"}) {
+		t.Errorf("place IDs = %v, want [r1]", got)
+	}
+}
+
+func TestMondayFirstHours(t *testing.T) {
+	monday := mondayFirstDescriptions()
+	sunday := append([]string{monday[6]}, monday[:6]...)
+	french := []string{
+		"lundi: 09:00 – 17:00", "mardi: 09:00 – 17:00", "mercredi: 09:00 – 17:00", "jeudi: 09:00 – 17:00",
+		"vendredi: 09:00 – 17:00", "samedi: Fermé", "dimanche: Fermé",
+	}
+	duplicate := append([]string{}, monday...)
+	duplicate[6] = "Monday: Closed"
+
+	cases := []struct {
+		name   string
+		in     []string
+		wantOK bool
+	}{
+		{"monday first is unchanged", monday, true},
+		{"sunday first is reordered", sunday, true},
+		{"six entries", monday[:6], false},
+		{"duplicate day", duplicate, false},
+		{"not english", french, false},
+		{"nil", nil, false},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			hours, ok := mondayFirstHours(c.in)
+			if ok != c.wantOK {
+				t.Fatalf("ok = %v, want %v", ok, c.wantOK)
+			}
+			if !ok {
+				if hours != nil {
+					t.Errorf("hours = %v, want nil when not ok", hours)
+				}
+				return
+			}
+			if !reflect.DeepEqual(hours.Hours, monday) {
+				t.Errorf("hours = %v, want Monday-first %v", hours.Hours, monday)
+			}
+		})
+	}
+}
+
+func TestPriceLevelFromEnum(t *testing.T) {
+	cases := map[string]int{
+		"":                           0,
+		"PRICE_LEVEL_FREE":           0,
+		"PRICE_LEVEL_UNSPECIFIED":    0,
+		"PRICE_LEVEL_INEXPENSIVE":    1,
+		"PRICE_LEVEL_MODERATE":       2,
+		"PRICE_LEVEL_EXPENSIVE":      3,
+		"PRICE_LEVEL_VERY_EXPENSIVE": 4,
+		"SOMETHING_NEW":              0,
+	}
+	for level, want := range cases {
+		if got := priceLevelFromEnum(level); got != want {
+			t.Errorf("priceLevelFromEnum(%q) = %d, want %d", level, got, want)
+		}
+	}
+}
+
+// Billing guard, mirroring TestDetailedSearchFieldsMask: a single Atmosphere-tier
+// field, a photo or a wildcard moves every category search to a dearer SKU.
+func TestPlacesNewNearbyFieldMaskStaysOffAtmosphereTier(t *testing.T) {
+	banned := map[string]bool{
+		"places.editorialSummary":  true,
+		"places.paymentOptions":    true,
+		"places.reviews":           true,
+		"places.photos":            true,
+		"places.generativeSummary": true,
+		"*":                        true,
+	}
+	if len(PlacesNewNearbyFieldMask) == 0 {
+		t.Fatal("PlacesNewNearbyFieldMask is empty")
+	}
+	for _, field := range PlacesNewNearbyFieldMask {
+		if banned[field] || strings.Contains(field, "*") {
+			t.Errorf("PlacesNewNearbyFieldMask holds %q, which raises the billing tier", field)
+		}
+		if !strings.HasPrefix(field, "places.") {
+			t.Errorf("PlacesNewNearbyFieldMask entry %q is not a places.* path", field)
+		}
+	}
+}
+
+func TestRestoreCachedDetailsFillsMissingPhoto(t *testing.T) {
+	storedPhoto := POI.PlacePhoto{Reference: "stored-ref", Height: 300, Width: 500}
+	freshPhoto := POI.PlacePhoto{Reference: "fresh-ref", Height: 100, Width: 100}
+	places := []POI.Place{
+		{ID: "no-photo"},
+		{ID: "has-photo", Photo: freshPhoto},
+	}
+	cached := map[string]POI.Place{
+		"no-photo":  {ID: "no-photo", Photo: storedPhoto},
+		"has-photo": {ID: "has-photo", Photo: storedPhoto},
+	}
+
+	restoreCachedDetails(places, cached)
+
+	if places[0].Photo != storedPhoto {
+		t.Errorf("missing photo = %+v, want the stored photo", places[0].Photo)
+	}
+	if places[1].Photo != freshPhoto {
+		t.Errorf("fresh photo = %+v, want it left alone", places[1].Photo)
+	}
+}
