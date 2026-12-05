@@ -6,6 +6,7 @@ import (
 	"testing"
 
 	"github.com/weihesdlegend/Vacation-planner/POI"
+	"github.com/weihesdlegend/Vacation-planner/placesnew"
 )
 
 // stubCategorySearcher stands in for the Places API (New) adapter.
@@ -250,38 +251,33 @@ func TestPlacesNewRouterComposesUnderAppleRouter(t *testing.T) {
 	}
 }
 
-// Nearby Search (New) has no pagination: it returns at most 20 places per
-// searched type, so a category with one searched type (Lodging) tops out at 20.
-// The legacy client pages until the caller's minimum is met. A request for more
-// than the new API can return stays on legacy; answered short, the cell would be
-// stamped fresh and the places beyond the first 20 hidden for the refresh window.
-func TestPlacesNewRouterKeepsSearchesBeyondNewAPICapacityOnLegacy(t *testing.T) {
-	_ = CreateLogger()
+// Nearby Search (New) cannot page, the legacy client can. A search stays on the new
+// API when it returned everything there is, and moves to legacy only when a full
+// page left the request short: there the legacy client's next page has more.
+func TestPlacesNewRouterMovesToLegacyOnlyWhenPagingWouldFindMore(t *testing.T) {
 	cases := []struct {
 		name          string
-		category      POI.PlaceCategory
+		lodgingFound  int
 		minNumResults uint
-		wantNew       int
 		wantLegacy    int
 	}{
-		{"lodging within one page", POI.PlaceCategoryLodging, 20, 1, 0},
-		{"lodging beyond one page", POI.PlaceCategoryLodging, 21, 0, 1},
-		{"lodging at the endpoint's maximum", POI.PlaceCategoryLodging, 40, 0, 1},
-		{"eatery at the endpoint's maximum", POI.PlaceCategoryEatery, 40, 1, 0},
-		{"no minimum", POI.PlaceCategoryLodging, 0, 1, 0},
+		{"a full page that meets the minimum", 20, 20, 0},
+		{"a full page that leaves the request short", 20, 21, 1},
+		{"everything there is, though short", 12, 40, 0},
 	}
 	for _, tc := range cases {
+		api := &fakePlacesNewAPI{results: map[string][]placesnew.Place{
+			"lodging": apiPlaces("hotel", "lodging", tc.lodgingFound),
+		}}
 		legacy := &stubSearchClient{}
-		placesNew := &stubCategorySearcher{}
-		router := NewPlacesNewRouter(legacy, placesNew)
-		request := &PlaceSearchRequest{PlaceCat: tc.category, MinNumResults: tc.minNumResults}
+		router := NewPlacesNewRouter(legacy, newPlacesNewClientForTest(api))
+		request := &PlaceSearchRequest{PlaceCat: POI.PlaceCategoryLodging, Radius: 8000, MinNumResults: tc.minNumResults}
 
 		if _, err := router.NearbySearch(context.Background(), request); err != nil {
 			t.Fatalf("%s: NearbySearch: %v", tc.name, err)
 		}
-		if placesNew.calls != tc.wantNew || legacy.nearbySearchCalls != tc.wantLegacy {
-			t.Errorf("%s: new client calls = %d, legacy calls = %d, want %d and %d",
-				tc.name, placesNew.calls, legacy.nearbySearchCalls, tc.wantNew, tc.wantLegacy)
+		if legacy.nearbySearchCalls != tc.wantLegacy {
+			t.Errorf("%s: legacy NearbySearch calls = %d, want %d", tc.name, legacy.nearbySearchCalls, tc.wantLegacy)
 		}
 	}
 }

@@ -18,10 +18,11 @@ type categorySearcher interface {
 //
 // Keyword (brand) searches stay on next because Nearby Search (New) has no keyword
 // parameter. So do eatery searches at price level 3 or 4, which the legacy request
-// narrows with MinPrice and MaxPrice: the new API has no price filter. So do
-// searches asking for more places than the new API can return without paging
-// (placesNewCapacity). Any error from the new API falls back to next for that
-// search, so a revoked key or a disabled API costs the saving, not the feature.
+// narrows with MinPrice and MaxPrice: the new API has no price filter. Any error
+// from the new API falls back to next for that search, so a revoked key or a
+// disabled API costs the saving, not the feature. That includes
+// ErrPlacesNewNeedsPaging: a search only paging can complete is finished by next,
+// which can page.
 type PlacesNewRouter struct {
 	next      SearchClient
 	placesNew categorySearcher
@@ -41,14 +42,6 @@ func (r *PlacesNewRouter) NearbySearch(ctx context.Context, request *PlaceSearch
 		return r.next.NearbySearch(ctx, request)
 	}
 
-	if request.MinNumResults > placesNewCapacity(request.PlaceCat) {
-		// Nearby Search (New) cannot page. The legacy client keeps paging until the
-		// caller's minimum is met, so a request for more than one new-API search can
-		// return stays there: answered short, the cell would be stamped fresh and the
-		// places beyond the first page hidden for the refresh window.
-		return r.next.NearbySearch(ctx, request)
-	}
-
 	places, err := r.placesNew.NearbySearch(ctx, request)
 	if err != nil {
 		// A fallback costs the failed attempt plus a legacy search with its Place
@@ -59,12 +52,6 @@ func (r *PlacesNewRouter) NearbySearch(ctx context.Context, request *PlaceSearch
 	// An empty result is an answer, not a failure: nothing of this category is in
 	// range. Falling back would buy the same answer twice.
 	return places, nil
-}
-
-// placesNewCapacity is the most places one Places API (New) category search can
-// return: a full page for each of the category's searched types.
-func placesNewCapacity(category POI.PlaceCategory) uint {
-	return uint(len(POI.GetPlaceTypes(category)) * placesNewMaxResultCount)
 }
 
 func (r *PlacesNewRouter) Geocode(ctx context.Context, query *GeocodeQuery) (float64, float64, error) {

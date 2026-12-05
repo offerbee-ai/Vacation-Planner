@@ -3,6 +3,7 @@ package iowrappers
 import (
 	"context"
 	"errors"
+	"fmt"
 	"reflect"
 	"sort"
 	"strings"
@@ -535,5 +536,95 @@ func TestPlacesNewOnlyOpenPlacesAreServed(t *testing.T) {
 	sort.Strings(fromCache)
 	if !reflect.DeepEqual(fromCache, want) {
 		t.Errorf("cache read served %v, want %v", fromCache, want)
+	}
+}
+
+// apiPlaces returns n distinct places of one type.
+func apiPlaces(idPrefix, placeType string, n int) []placesnew.Place {
+	places := make([]placesnew.Place, n)
+	for i := range places {
+		places[i] = newAPIPlace(fmt.Sprintf("%s-%d", idPrefix, i), placeType, placeType)
+	}
+	return places
+}
+
+func wellnessRequest(minNumResults uint) *PlaceSearchRequest {
+	return &PlaceSearchRequest{
+		PlaceCat:      POI.PlaceCategoryWellness,
+		Location:      POI.Location{Latitude: 37.7879, Longitude: -122.4075},
+		Radius:        8000,
+		MinNumResults: minNumResults,
+	}
+}
+
+// Each searched type returns at most one page of 20 and the API cannot page. In an
+// area with 40 gyms and few spas or pharmacies, a request for 40 gets 20 gyms: the
+// spare room in the other types' pages is no use to the gyms. The legacy client can
+// fetch the next page of gyms, so the search is handed to it. The caller would
+// otherwise stamp the short answer fresh and hide the rest for the refresh window.
+func TestPlacesNewNearbySearchAsksForPagingWhenAFullPageLeavesTheRequestShort(t *testing.T) {
+	api := &fakePlacesNewAPI{results: map[string][]placesnew.Place{
+		"gym":      apiPlaces("gym", "gym", placesNewMaxResultCount),
+		"spa":      apiPlaces("spa", "spa", 3),
+		"pharmacy": apiPlaces("pharmacy", "pharmacy", 2),
+	}}
+	client := newPlacesNewClientForTest(api)
+
+	places, err := client.NearbySearch(context.Background(), wellnessRequest(40))
+	if !errors.Is(err, ErrPlacesNewNeedsPaging) {
+		t.Fatalf("err = %v, want ErrPlacesNewNeedsPaging", err)
+	}
+	if len(places) != 0 {
+		t.Errorf("returned %d places with the error, want none: a short answer must not be served", len(places))
+	}
+}
+
+// With no full page the API has returned everything in range. Paging would find
+// nothing more, so the short answer is the answer.
+func TestPlacesNewNearbySearchAnswersShortWhenNoTypeFilledItsPage(t *testing.T) {
+	api := &fakePlacesNewAPI{results: map[string][]placesnew.Place{
+		"gym":      apiPlaces("gym", "gym", placesNewMaxResultCount-1),
+		"spa":      apiPlaces("spa", "spa", 3),
+		"pharmacy": apiPlaces("pharmacy", "pharmacy", 2),
+	}}
+	client := newPlacesNewClientForTest(api)
+
+	places, err := client.NearbySearch(context.Background(), wellnessRequest(40))
+	if err != nil {
+		t.Fatalf("NearbySearch: %v", err)
+	}
+	if len(places) != placesNewMaxResultCount-1+3+2 {
+		t.Errorf("returned %d places, want all %d found", len(places), placesNewMaxResultCount-1+3+2)
+	}
+}
+
+func TestPlacesNewNearbySearchAnswersWhenFullPagesMeetTheMinimum(t *testing.T) {
+	api := &fakePlacesNewAPI{results: map[string][]placesnew.Place{
+		"gym":      apiPlaces("gym", "gym", placesNewMaxResultCount),
+		"spa":      apiPlaces("spa", "spa", placesNewMaxResultCount),
+		"pharmacy": apiPlaces("pharmacy", "pharmacy", 2),
+	}}
+	client := newPlacesNewClientForTest(api)
+
+	places, err := client.NearbySearch(context.Background(), wellnessRequest(40))
+	if err != nil {
+		t.Fatalf("NearbySearch: %v", err)
+	}
+	if len(places) != 2*placesNewMaxResultCount+2 {
+		t.Errorf("returned %d places, want %d", len(places), 2*placesNewMaxResultCount+2)
+	}
+}
+
+// Only places of the requested category can be served for it, so only those count
+// toward the minimum: 20 results of which one is really a restaurant are 19 hotels.
+func TestPlacesNewNearbySearchCountsOnlyTheRequestedCategoryTowardTheMinimum(t *testing.T) {
+	lodging := apiPlaces("hotel", "lodging", placesNewMaxResultCount-1)
+	lodging = append(lodging, newAPIPlace("diner-with-rooms", "restaurant", "restaurant", "lodging"))
+	api := &fakePlacesNewAPI{results: map[string][]placesnew.Place{"lodging": lodging}}
+	client := newPlacesNewClientForTest(api)
+
+	request := &PlaceSearchRequest{PlaceCat: POI.PlaceCategoryLodging, Radius: 8000, MinNumResults: placesNewMaxResultCount}
+	if _, err := client.NearbySearch(context.Background(), request); !errors.Is(err, ErrPlacesNewNeedsPaging) {
+		t.Fatalf("err = %v, want ErrPlacesNewNeedsPaging", err)
 	}
 }

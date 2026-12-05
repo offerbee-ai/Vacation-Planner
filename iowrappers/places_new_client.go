@@ -46,6 +46,19 @@ const (
 	placesNewLanguageCode   = "en"
 )
 
+// ErrPlacesNewNeedsPaging reports a search the API answered but only paging could
+// complete: it found fewer places of the category than the request's minimum, and
+// at least one searched type returned a full page, so more of that type exist.
+//
+// Nearby Search (New) cannot page and the legacy client can, so the router hands
+// such a search to legacy. Returning the short answer instead would have the
+// caller stamp it fresh and hide the remaining places for the refresh window. The
+// room left in other types' pages does not help: each type has its own limit.
+//
+// A short answer with no full page is not this error. The API then returned
+// everything in range, and paging would find nothing more.
+var ErrPlacesNewNeedsPaging = errors.New("more places exist than Nearby Search (New) returns without paging")
+
 // PlacesNewNearbyFieldMask is what every category search requests.
 //
 // A request bills at the highest SKU tier of any field listed. Everything here is
@@ -93,7 +106,8 @@ func NewPlacesNewClient(api placesNewAPI) *PlacesNewClient {
 // It issues one request per searched type of the category. If any of them fails
 // the whole search fails and no places are returned: the caller stamps a
 // successful search fresh for MinMapsResultRefreshDuration, so a partial result
-// must not look like a complete one.
+// must not look like a complete one. For the same reason it returns
+// ErrPlacesNewNeedsPaging rather than an answer only paging could complete.
 func (c *PlacesNewClient) NearbySearch(ctx context.Context, request *PlaceSearchRequest) ([]POI.Place, error) {
 	if request.Keyword != "" {
 		return nil, errors.New("placesnew: keyword searches are not supported by Nearby Search (New)")
@@ -141,7 +155,12 @@ func (c *PlacesNewClient) NearbySearch(ctx context.Context, request *PlaceSearch
 	places := make([]POI.Place, 0)
 	seen := make(map[string]bool)
 	unresolved := make(map[string]int)
+	var fullPageTypes []POI.LocationType
+	inCategory := 0
 	for i := range placeTypes {
+		if len(fetched[i].places) >= placesNewMaxResultCount {
+			fullPageTypes = append(fullPageTypes, placeTypes[i])
+		}
 		for _, result := range fetched[i].places {
 			if seen[result.ID] {
 				continue
@@ -160,7 +179,16 @@ func (c *PlacesNewClient) NearbySearch(ctx context.Context, request *PlaceSearch
 				continue
 			}
 			places = append(places, placeFromPlacesNew(result, locationType))
+			// Only a place of the requested category can be served for it.
+			if category, ok := POI.GetPlaceCategory(locationType); ok && category == request.PlaceCat {
+				inCategory++
+			}
 		}
+	}
+
+	if uint(inCategory) < request.MinNumResults && len(fullPageTypes) > 0 {
+		return nil, fmt.Errorf("placesnew: category %s has %d of the %d places asked for and place types %v returned a full page: %w",
+			request.PlaceCat, inCategory, request.MinNumResults, fullPageTypes, ErrPlacesNewNeedsPaging)
 	}
 
 	Logger.Infof("placesnew: nearby search category=%s requests=%d places=%d unresolved=%d unresolvedPrimaryTypes=%v duration=%s",
