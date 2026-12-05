@@ -318,6 +318,19 @@ func (s *PoiSearcher) persistAndFilterSearchResults(ctx context.Context, req *Pl
 		}
 	}
 
+	if req.Keyword == "" {
+		// Serve only places filed under the requested category. A provider may return a
+		// place whose own type belongs elsewhere (Nearby Search (New) matches a hotel with
+		// a restaurant on an Eatery search): the write above files it under its own
+		// category, so a read of this category's bucket would never return it, and callers
+		// label what they get with the category they asked for. Legacy results always
+		// pass: they are stamped with the searched type, which is of the category.
+		newPlaces = Filter(newPlaces, func(place POI.Place) bool {
+			placeCategory, ok := POI.GetPlaceCategory(place.LocationType)
+			return ok && placeCategory == req.PlaceCat
+		})
+	}
+
 	if !req.IncludeClosedPlaces {
 		totalPlacesCount := len(newPlaces)
 		newPlaces = Filter(newPlaces, func(place POI.Place) bool { return place.Status == POI.Operational })
