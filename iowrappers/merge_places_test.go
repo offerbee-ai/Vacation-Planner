@@ -304,3 +304,80 @@ func TestNearbySearchLeavesTheCellUnstampedWhenTheMergedWriteFails(t *testing.T)
 		t.Errorf("served from cache = %+v, want p1", served)
 	}
 }
+
+// inCategoryBucket reports whether a place is a member of a category's geo bucket.
+func inCategoryBucket(t *testing.T, r *RedisClient, category POI.PlaceCategory, placeID string) bool {
+	t.Helper()
+	err := r.Get().ZScore(context.Background(), POI.EncodeNearbySearchRedisKey(category), placeID).Err()
+	if errors.Is(err, redis.Nil) {
+		return false
+	}
+	if err != nil {
+		t.Fatalf("ZScore: %v", err)
+	}
+	return true
+}
+
+// A place has one record, so it belongs to one category. When a search reports a
+// place under a different category than the one it was filed under — a hotel an
+// earlier restaurant search stamped as a restaurant — the write must also take it
+// out of its former bucket. A read trusts the bucket: left there, the hotel would
+// keep being served as an eatery.
+func TestMergePlacesAddGeoLocationsMovesAPlaceWhoseCategoryChanged(t *testing.T) {
+	r, _ := newMergePlacesFixture(t)
+	ctx := context.Background()
+
+	filedAsEatery := restaurantPlace("hotel")
+	r.SetPlacesAddGeoLocations(ctx, []POI.Place{filedAsEatery})
+	if !inCategoryBucket(t, r, POI.PlaceCategoryEatery, "hotel") {
+		t.Fatal("setup: the hotel is not in the Eatery bucket")
+	}
+
+	hotel := restaurantPlace("hotel")
+	hotel.LocationType = POI.LocationTypeLodging
+	hotel.Types = []string{"lodging", "restaurant"}
+	if err := r.MergePlacesAddGeoLocations(ctx, []POI.Place{hotel}); err != nil {
+		t.Fatalf("MergePlacesAddGeoLocations: %v", err)
+	}
+
+	if !inCategoryBucket(t, r, POI.PlaceCategoryLodging, "hotel") {
+		t.Error("the hotel was not filed under Lodging")
+	}
+	if inCategoryBucket(t, r, POI.PlaceCategoryEatery, "hotel") {
+		t.Error("the hotel is still in the Eatery bucket")
+	}
+
+	eateries, err := r.NearbySearch(ctx, &PlaceSearchRequest{
+		PlaceCat: POI.PlaceCategoryEatery, Location: hotel.Location, Radius: 2000, MinNumResults: 5,
+	})
+	if err != nil {
+		t.Fatalf("NearbySearch: %v", err)
+	}
+	if len(eateries) != 0 {
+		t.Errorf("an Eatery read served %v, want nothing: the only place nearby is a hotel", placeIDs(eateries))
+	}
+}
+
+// The legacy client stamps a place with the type it searched for, not the place's
+// own type. That stamp is no evidence the place left its real category, so such a
+// write must not take it out of another bucket: a restaurant search that matches a
+// hotel would otherwise remove the hotel from Lodging.
+func TestMergePlacesAddGeoLocationsKeepsOtherBucketsForASearchedTypeStamp(t *testing.T) {
+	r, _ := newMergePlacesFixture(t)
+	ctx := context.Background()
+
+	hotel := restaurantPlace("hotel")
+	hotel.LocationType = POI.LocationTypeLodging
+	hotel.Types = []string{"lodging", "restaurant"}
+	r.SetPlacesAddGeoLocations(ctx, []POI.Place{hotel})
+
+	stampedByRestaurantSearch := restaurantPlace("hotel")
+	stampedByRestaurantSearch.Types = []string{"lodging", "restaurant"}
+	if err := r.MergePlacesAddGeoLocations(ctx, []POI.Place{stampedByRestaurantSearch}); err != nil {
+		t.Fatalf("MergePlacesAddGeoLocations: %v", err)
+	}
+
+	if !inCategoryBucket(t, r, POI.PlaceCategoryLodging, "hotel") {
+		t.Error("the hotel was removed from Lodging by a restaurant search's stamp")
+	}
+}

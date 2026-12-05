@@ -295,6 +295,38 @@ func queuePlaceWrites(ctx context.Context, pipe redis.Pipeliner, places []POI.Pl
 	}
 }
 
+// queueStaleBucketRemovals queues, for each place, its removal from every category
+// bucket other than the one it is filed under.
+//
+// A place has one record and so one category, and a read trusts the bucket. Without
+// this, a place refiled under a new category (a hotel an earlier restaurant search
+// stamped as a restaurant, now reported as lodging) would stay in its former bucket
+// and keep being served from it. The rule is the one
+// RemoveMisclassifiedPlacesFromCategoryBuckets applies after the fact.
+//
+// Only a place filed under its own primary type is touched. The legacy client
+// stamps a place with the type it searched for; when that disagrees with the
+// place's primary type the stamp is no evidence it left its real category, and
+// removing it there would take a hotel out of Lodging because a restaurant search
+// matched it.
+func queueStaleBucketRemovals(ctx context.Context, pipe redis.Pipeliner, places []POI.Place) {
+	for _, place := range places {
+		filedUnder, ok := POI.GetPlaceCategory(place.LocationType)
+		if !ok {
+			continue
+		}
+		ownCategory, ok := POI.GetPlaceCategory(POI.PrimaryLocationType(place.Types))
+		if !ok || ownCategory != filedUnder {
+			continue
+		}
+		for _, category := range POI.AllPlaceCategories {
+			if category != filedUnder {
+				pipe.ZRem(ctx, POI.EncodeNearbySearchRedisKey(category), place.ID)
+			}
+		}
+	}
+}
+
 // mergePlacesMaxAttempts bounds how often one batch is redone because another
 // writer changed one of its records between the read and the write.
 const mergePlacesMaxAttempts = 3
@@ -309,6 +341,10 @@ const mergePlacesMaxAttempts = 3
 // incomplete record never replaces a complete one. And if another writer changes
 // one of the records between the read and the write, the write does not happen
 // and the batch is redone against the new records.
+//
+// The same transaction takes each place out of any other category's bucket
+// (queueStaleBucketRemovals), so a place whose category changed is not left
+// behind in its former one.
 //
 // places is completed in place for every batch that is written, so the caller
 // serves what was stored. The first error is returned after every batch has been
@@ -371,6 +407,7 @@ func (r *RedisClient) mergePlaceBatch(ctx context.Context, batch []POI.Place) er
 
 		_, err = tx.TxPipelined(ctx, func(pipe redis.Pipeliner) error {
 			queuePlaceWrites(ctx, pipe, merged)
+			queueStaleBucketRemovals(ctx, pipe, merged)
 			return nil
 		})
 		return err
