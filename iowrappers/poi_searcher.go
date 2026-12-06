@@ -52,6 +52,9 @@ type PoiSearcher struct {
 	// stored records, and write them, in one Redis transaction. EnablePlacesNew
 	// sets it: Places API (New) results lack fields an earlier search stored.
 	mergeOnWrite bool
+	// coldSearches lets one provider search per freshness marker run at a time,
+	// so requests that overlap on a stale cell pay for it once. See NearbySearch.
+	coldSearches keyedLock
 }
 
 // GeocodeQuery can also be used as the result of reverse geocoding
@@ -212,53 +215,29 @@ func (s *PoiSearcher) NearbySearch(context context.Context, request *PlaceSearch
 	}
 	lat, lng := request.Location.Latitude, request.Location.Longitude
 
-	var savedPlaces, places []POI.Place
-	var placesErr error
-	savedPlaces, placesErr = s.redisClient.NearbySearch(context, request)
-	if placesErr != nil {
-		Logger.Error(placesErr)
-	}
-
-	// when an external search last covered this location cell
-	var lastSearchTime time.Time
-	var lastSearchTimeMiss error
-	if request.Keyword != "" {
-		lastSearchTime, lastSearchTimeMiss = s.redisClient.GetBrandMapsLastSearchTime(context, lat, lng, request.Keyword)
-	} else {
-		lastSearchTime, lastSearchTimeMiss = s.redisClient.GetMapsLastSearchTime(context, lat, lng, request.PlaceCat, request.PriceLevel)
-	}
-
 	currentTime := time.Now()
-
-	markerAge := currentTime.Sub(lastSearchTime)
-	isFresh := canServeFromCache(len(savedPlaces), placesErr, lastSearchTimeMiss, markerAge)
-
-	// Log everything needed to tell an empty bucket from a stale marker from a wrong key. The
-	// count alone cannot distinguish them.
-	Logger.Debugw("(PoiSearcher)NearbySearch: redis lookup",
-		"request_id", context.Value(ContextRequestIdKey),
-		"places_from_redis", len(savedPlaces),
-		"bucket_key", nearbySearchRedisKey(request),
-		"category", request.PlaceCat,
-		"price_level", request.PriceLevel,
-		"keyword", request.Keyword,
-		"search_center", fmt.Sprintf("%.4f,%.4f", lat, lng),
-		"cell", POI.EncodeSearchCell(lat, lng),
-		"radius", request.Radius,
-		"marker_age", markerAge,
-		"marker_missing", lastSearchTimeMiss != nil,
-		"fresh", isFresh,
-	)
-
+	savedPlaces, isFresh := s.lookupCachedPlaces(context, request, currentTime)
 	if isFresh {
-		Logger.Infof("(PoiSearcher)NearbySearch: [request_id: %s] Using Redis to fulfill request for location %+v with category %s, keyword %q and price level %d",
-			context.Value(ContextRequestIdKey),
-			request.Location,
-			request.PlaceCat,
-			request.Keyword,
-			request.PriceLevel)
-		places = append(places, savedPlaces...)
-		return places, nil
+		return savedPlaces, nil
+	}
+
+	// One external search per freshness marker at a time. Two requests that find the same cell
+	// stale within the same few hundred milliseconds (an app that asks twice on launch, two
+	// users in one cell) would otherwise each pay for the full search. The second waits, then
+	// looks again: the first has stamped the cell, so it is answered from the cache with its
+	// own radius and filters. If the first failed or could not cache its results the cell is
+	// still stale and the second searches for itself.
+	unlock, waited, lockErr := s.coldSearches.lock(context, lastSearchMarkerField(request))
+	if lockErr != nil {
+		return nil, lockErr
+	}
+	defer unlock()
+	if waited {
+		currentTime = time.Now()
+		savedPlaces, isFresh = s.lookupCachedPlaces(context, request, currentTime)
+		if isFresh {
+			return savedPlaces, nil
+		}
 	}
 
 	// initiate a new external search
@@ -267,6 +246,7 @@ func (s *PoiSearcher) NearbySearch(context context.Context, request *PlaceSearch
 		return nil, searchErr
 	}
 
+	var places []POI.Place
 	served, persistErr := s.persistAndFilterSearchResults(context, request, newPlaces)
 	places = append(places, served...)
 
@@ -288,6 +268,67 @@ func (s *PoiSearcher) NearbySearch(context context.Context, request *PlaceSearch
 	}
 
 	return places, nil
+}
+
+// lastSearchMarkerField names the freshness marker a search of request would stamp: the
+// cell with its category and price level, or the cell with its brand keyword.
+func lastSearchMarkerField(request *PlaceSearchRequest) string {
+	lat, lng := request.Location.Latitude, request.Location.Longitude
+	if request.Keyword != "" {
+		return POI.EncodeBrandLastSearchTimeField(request.Keyword, lat, lng)
+	}
+	return POI.EncodeLastSearchTimeField(request.PlaceCat, request.PriceLevel, lat, lng)
+}
+
+// lookupCachedPlaces reads the request's places from the cache and reports whether they may
+// be served as they are, without an external search, as of now.
+func (s *PoiSearcher) lookupCachedPlaces(context context.Context, request *PlaceSearchRequest, now time.Time) (places []POI.Place, isFresh bool) {
+	lat, lng := request.Location.Latitude, request.Location.Longitude
+
+	savedPlaces, placesErr := s.redisClient.NearbySearch(context, request)
+	if placesErr != nil {
+		Logger.Error(placesErr)
+	}
+
+	// when an external search last covered this location cell
+	var lastSearchTime time.Time
+	var lastSearchTimeMiss error
+	if request.Keyword != "" {
+		lastSearchTime, lastSearchTimeMiss = s.redisClient.GetBrandMapsLastSearchTime(context, lat, lng, request.Keyword)
+	} else {
+		lastSearchTime, lastSearchTimeMiss = s.redisClient.GetMapsLastSearchTime(context, lat, lng, request.PlaceCat, request.PriceLevel)
+	}
+
+	markerAge := now.Sub(lastSearchTime)
+	isFresh = canServeFromCache(len(savedPlaces), placesErr, lastSearchTimeMiss, markerAge)
+
+	// Log everything needed to tell an empty bucket from a stale marker from a wrong key. The
+	// count alone cannot distinguish them.
+	Logger.Debugw("(PoiSearcher)NearbySearch: redis lookup",
+		"request_id", context.Value(ContextRequestIdKey),
+		"places_from_redis", len(savedPlaces),
+		"bucket_key", nearbySearchRedisKey(request),
+		"category", request.PlaceCat,
+		"price_level", request.PriceLevel,
+		"keyword", request.Keyword,
+		"search_center", fmt.Sprintf("%.4f,%.4f", lat, lng),
+		"cell", POI.EncodeSearchCell(lat, lng),
+		"radius", request.Radius,
+		"marker_age", markerAge,
+		"marker_missing", lastSearchTimeMiss != nil,
+		"fresh", isFresh,
+	)
+
+	if !isFresh {
+		return nil, false
+	}
+	Logger.Infof("(PoiSearcher)NearbySearch: [request_id: %s] Using Redis to fulfill request for location %+v with category %s, keyword %q and price level %d",
+		context.Value(ContextRequestIdKey),
+		request.Location,
+		request.PlaceCat,
+		request.Keyword,
+		request.PriceLevel)
+	return append(places, savedPlaces...), true
 }
 
 // persistAndFilterSearchResults writes a cold search's results to the cache and returns the slice
