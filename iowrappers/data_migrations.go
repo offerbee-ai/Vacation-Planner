@@ -27,6 +27,17 @@ const (
 	PlaceDetailsFieldUserRatingsCount PlaceDetailsFields = "ratings_count"
 )
 
+// RemovePlacesRequiredFields is what the remove-places migration requires of a
+// stored record; a record missing any of them is deleted.
+//
+// A photo is deliberately not required. The Places API (New) path requests no
+// photos, so every place it stores first has none, and requiring one would delete
+// all of them in a single pass while their freshness markers keep those cells from
+// being searched again (TestRemovePlacesKeepsPlacesWithoutPhoto).
+var RemovePlacesRequiredFields = []PlaceDetailsFields{
+	PlaceDetailsFieldURL, PlaceDetailsFieldUserRatingsCount,
+}
+
 func (s *PoiSearcher) RemovePlaces(context context.Context, nonEmptyFields []PlaceDetailsFields) error {
 	if err := s.redisClient.RemovePlaces(context, nonEmptyFields); err != nil {
 		Logger.Error(err)
@@ -99,8 +110,13 @@ func (r *RedisClient) removePlace(context context.Context, placeRedisKey string,
 // used: POI.CreatePlace backfills every missing weekday with a default string
 // ("8:30 am – 9:30 pm"), so hours are never empty on a stored record and the check would always
 // pass. FormattedAddress is also unusable because the Nearby Search response carries one of its
-// own. URL has exactly one source — urlMap, populated only from a Details result — so a
-// non-empty URL is proof a Details call has landed on this record.
+// own. On the legacy path URL has exactly one source — urlMap, populated only from a Details
+// result — so a non-empty URL is proof a Details call has landed on this record.
+//
+// The Places API (New) path also sets URL, straight from its search response, which carries
+// everything Details would have bought (hours, address, URL). Such a record therefore counts as
+// current here too, and a later legacy search (brand path, or the fallback) will not buy Details
+// for it until PlaceDetailsRefreshDuration has passed — which is the intent.
 var detailsSourcedFields = []PlaceDetailsFields{PlaceDetailsFieldURL}
 
 // placeDetailsAreCurrent reports whether a stored record can stand in for a Place Details call,

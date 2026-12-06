@@ -253,32 +253,7 @@ func (r *RedisClient) SetPlacesAddGeoLocations(c context.Context, places []POI.P
 		go func(placeBatch []POI.Place) {
 			defer wg.Done()
 			_, err := r.Get().Pipelined(c, func(pipe redis.Pipeliner) error {
-				for _, place := range placeBatch {
-					placeCategory, ok := POI.GetPlaceCategory(place.LocationType)
-					if !ok {
-						// Refuse to guess a bucket. A place whose type maps to no category
-						// came from a search whose type filter Google did not enforce, so
-						// writing it would poison whichever bucket we picked.
-						Logger.Errorf("SetPlacesAddGeoLocations: place %s has unmapped location type %q, skipping geo bucket write",
-							place.ID, place.LocationType)
-						continue
-					}
-					geoLocation := &redis.GeoLocation{
-						Name:      place.ID,
-						Latitude:  place.GetLocation().Latitude,
-						Longitude: place.GetLocation().Longitude,
-					}
-
-					redisKey := POI.EncodeNearbySearchRedisKey(placeCategory)
-					pipe.GeoAdd(c, redisKey, geoLocation)
-
-					json_, err := json.Marshal(place)
-					if err != nil {
-						Logger.Error(err)
-						continue
-					}
-					pipe.Set(c, PlaceDetailsRedisKeyPrefix+place.ID, json_, 0)
-				}
+				queuePlaceWrites(c, pipe, placeBatch)
 				return nil
 			})
 			if err != nil {
@@ -287,6 +262,171 @@ func (r *RedisClient) SetPlacesAddGeoLocations(c context.Context, places []POI.P
 		}(batch)
 	}
 	wg.Wait()
+}
+
+// queuePlaceWrites queues, for each place, its record and its membership of its
+// category's geo bucket.
+func queuePlaceWrites(ctx context.Context, pipe redis.Pipeliner, places []POI.Place) {
+	for _, place := range places {
+		placeCategory, ok := POI.GetPlaceCategory(place.LocationType)
+		if !ok {
+			// Refuse to guess a bucket. A place whose type maps to no category
+			// came from a search whose type filter Google did not enforce, so
+			// writing it would poison whichever bucket we picked.
+			Logger.Errorf("queuePlaceWrites: place %s has unmapped location type %q, skipping geo bucket write",
+				place.ID, place.LocationType)
+			continue
+		}
+		geoLocation := &redis.GeoLocation{
+			Name:      place.ID,
+			Latitude:  place.GetLocation().Latitude,
+			Longitude: place.GetLocation().Longitude,
+		}
+
+		redisKey := POI.EncodeNearbySearchRedisKey(placeCategory)
+		pipe.GeoAdd(ctx, redisKey, geoLocation)
+
+		json_, err := json.Marshal(place)
+		if err != nil {
+			Logger.Error(err)
+			continue
+		}
+		pipe.Set(ctx, PlaceDetailsRedisKeyPrefix+place.ID, json_, 0)
+	}
+}
+
+// queueStaleBucketRemovals queues, for each place, its removal from every category
+// bucket other than the one it is filed under.
+//
+// A place has one record and so one category, and a read trusts the bucket. Without
+// this, a place refiled under a new category (a hotel an earlier restaurant search
+// stamped as a restaurant, now reported as lodging) would stay in its former bucket
+// and keep being served from it. The rule is the one
+// RemoveMisclassifiedPlacesFromCategoryBuckets applies after the fact.
+//
+// Only a place filed under its own primary type is touched. The legacy client
+// stamps a place with the type it searched for; when that disagrees with the
+// place's primary type the stamp is no evidence it left its real category, and
+// removing it there would take a hotel out of Lodging because a restaurant search
+// matched it.
+func queueStaleBucketRemovals(ctx context.Context, pipe redis.Pipeliner, places []POI.Place) {
+	for _, place := range places {
+		filedUnder, ok := POI.GetPlaceCategory(place.LocationType)
+		if !ok {
+			continue
+		}
+		ownCategory, ok := POI.GetPlaceCategory(POI.PrimaryLocationType(place.Types))
+		if !ok || ownCategory != filedUnder {
+			continue
+		}
+		for _, category := range POI.AllPlaceCategories {
+			if category != filedUnder {
+				pipe.ZRem(ctx, POI.EncodeNearbySearchRedisKey(category), place.ID)
+			}
+		}
+	}
+}
+
+// mergePlacesMaxAttempts bounds how often one batch is redone because another
+// writer changed one of its records between the read and the write.
+const mergePlacesMaxAttempts = 3
+
+// MergePlacesAddGeoLocations is SetPlacesAddGeoLocations for results that may lack
+// fields an earlier search stored: a Places API (New) result carries no photo and
+// no summary, and sometimes no usable hours.
+//
+// Each batch reads the stored records, fills the gaps in the new ones from them
+// (restoreCachedDetails) and writes the result, all in one Redis transaction. Two
+// things follow. If the stored records cannot be read, nothing is written, so an
+// incomplete record never replaces a complete one. And if another writer changes
+// one of the records between the read and the write, the write does not happen
+// and the batch is redone against the new records.
+//
+// The same transaction takes each place out of any other category's bucket
+// (queueStaleBucketRemovals), so a place whose category changed is not left
+// behind in its former one.
+//
+// places is completed in place for every batch that is written, so the caller
+// serves what was stored. The first error is returned after every batch has been
+// tried; a failed batch leaves both Redis and its part of places untouched.
+func (r *RedisClient) MergePlacesAddGeoLocations(ctx context.Context, places []POI.Place) error {
+	if len(places) == 0 {
+		return nil
+	}
+
+	const batchSize = 100
+	numBatches := (len(places) + batchSize - 1) / batchSize
+	errs := make([]error, numBatches)
+
+	wg := &sync.WaitGroup{}
+	wg.Add(numBatches)
+	for i := 0; i < numBatches; i++ {
+		start := i * batchSize
+		end := min(start+batchSize, len(places))
+		// Batches are disjoint parts of places, so each goroutine writes only its own.
+		go func(i int, batch []POI.Place) {
+			defer wg.Done()
+			errs[i] = r.mergePlaceBatch(ctx, batch)
+		}(i, places[start:end])
+	}
+	wg.Wait()
+
+	return errors.Join(errs...)
+}
+
+func (r *RedisClient) mergePlaceBatch(ctx context.Context, batch []POI.Place) error {
+	keys := make([]string, len(batch))
+	for i, place := range batch {
+		keys[i] = PlaceDetailsRedisKeyPrefix + place.ID
+	}
+
+	var merged []POI.Place
+	mergeAndWrite := func(tx *redis.Tx) error {
+		values, err := tx.MGet(ctx, keys...).Result()
+		if err != nil {
+			return err
+		}
+		stored := make(map[string]POI.Place, len(batch))
+		for i, value := range values {
+			record, ok := value.(string)
+			if !ok {
+				continue // no record for this place yet
+			}
+			var place POI.Place
+			if err := json.Unmarshal([]byte(record), &place); err != nil {
+				Logger.Debugf("mergePlaceBatch: cannot parse record for %s: %v", batch[i].ID, err)
+				continue
+			}
+			stored[batch[i].ID] = place
+		}
+
+		// Merge into a copy: an attempt that is redone must start from the search's
+		// own results, not from ones already filled from a record that has changed.
+		merged = append([]POI.Place(nil), batch...)
+		restoreCachedDetails(merged, stored)
+
+		_, err = tx.TxPipelined(ctx, func(pipe redis.Pipeliner) error {
+			queuePlaceWrites(ctx, pipe, merged)
+			queueStaleBucketRemovals(ctx, pipe, merged)
+			return nil
+		})
+		return err
+	}
+
+	var err error
+	for attempt := 0; attempt < mergePlacesMaxAttempts; attempt++ {
+		// WATCH makes EXEC fail with TxFailedErr when any of these records changed
+		// after the MGET above read it.
+		err = r.client.Watch(ctx, mergeAndWrite, keys...)
+		if err == nil {
+			copy(batch, merged)
+			return nil
+		}
+		if !errors.Is(err, redis.TxFailedErr) {
+			break
+		}
+	}
+	return fmt.Errorf("merging %d places into the cache: %w", len(batch), err)
 }
 
 // SetPlacesAddGeoLocationsForBrand stores place details and adds places to a brand-scoped

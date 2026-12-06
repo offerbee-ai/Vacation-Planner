@@ -173,3 +173,54 @@ func TestRemovePlacesClearsEveryCategoryBucket(t *testing.T) {
 		}
 	}
 }
+
+// Places first stored by the Places API (New) path never carry a photo: its field
+// mask requests none. The remove-places migration must not treat that as a broken
+// record, or one maintenance pass would delete every place the new path added
+// while their freshness markers keep the cells from being searched again.
+func TestRemovePlacesKeepsPlacesWithoutPhoto(t *testing.T) {
+	RedisMockSvr, _ := miniredis.Run()
+	defer RedisMockSvr.Close()
+
+	redisURL, _ := url.Parse("redis://" + RedisMockSvr.Addr())
+	redisClient := CreateRedisClient(redisURL)
+	ctx := context.Background()
+	_ = CreateLogger()
+
+	noPhoto := POI.Place{
+		ID:               "places-new-1",
+		Name:             "Tacos El Primo",
+		LocationType:     POI.LocationTypeRestaurant,
+		Location:         POI.Location{Latitude: 12.5635, Longitude: 14.7834},
+		URL:              "https://maps.google.com/?cid=1",
+		UserRatingsTotal: 321,
+	}
+	noURL := POI.Place{
+		ID:               "broken-1",
+		Name:             "No URL Diner",
+		LocationType:     POI.LocationTypeRestaurant,
+		Location:         POI.Location{Latitude: 12.5635, Longitude: 14.7834},
+		Photo:            POI.PlacePhoto{Reference: "photo-ref"},
+		UserRatingsTotal: 10,
+	}
+	for _, place := range []POI.Place{noPhoto, noURL} {
+		if err := redisClient.SetPlace(ctx, place); err != nil {
+			t.Fatalf("SetPlace(%s): %v", place.ID, err)
+		}
+	}
+
+	if err := redisClient.RemovePlaces(ctx, RemovePlacesRequiredFields); err != nil {
+		t.Fatalf("RemovePlaces: %v", err)
+	}
+
+	cached, err := redisClient.CachedPlaces(ctx, []string{noPhoto.ID, noURL.ID})
+	if err != nil {
+		t.Fatalf("CachedPlaces: %v", err)
+	}
+	if _, kept := cached[noPhoto.ID]; !kept {
+		t.Errorf("%s was removed for having no photo", noPhoto.ID)
+	}
+	if _, kept := cached[noURL.ID]; kept {
+		t.Errorf("%s has no URL and should still be removed", noURL.ID)
+	}
+}

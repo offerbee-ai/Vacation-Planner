@@ -48,6 +48,10 @@ type PoiSearcher struct {
 	// geocoding or nearby search — those go through searcher.
 	mapsClient  *MapsClient
 	redisClient *RedisClient
+	// mergeOnWrite makes a cold category search complete its results from the
+	// stored records, and write them, in one Redis transaction. EnablePlacesNew
+	// sets it: Places API (New) results lack fields an earlier search stored.
+	mergeOnWrite bool
 }
 
 // GeocodeQuery can also be used as the result of reverse geocoding
@@ -263,16 +267,25 @@ func (s *PoiSearcher) NearbySearch(context context.Context, request *PlaceSearch
 		return nil, searchErr
 	}
 
-	// Stamp the marker only after a search that actually succeeded. Stamping before the call
-	// was harmless while empty results were ignored, but now that a fresh marker suppresses the
-	// call, a failed search would silence retries for a full day.
+	served, persistErr := s.persistAndFilterSearchResults(context, request, newPlaces)
+	places = append(places, served...)
+
+	// Stamp the marker only after a search that actually succeeded and whose results reached
+	// the cache. Stamping before the call was harmless while empty results were ignored, but
+	// now that a fresh marker suppresses the call, a failed search would silence retries for a
+	// full day — and so would a failed write: the marker would vouch for a bucket that is empty
+	// or stale. An unstamped cell is searched again on the next request; the places this
+	// search found are served either way.
+	if persistErr != nil {
+		Logger.Errorf("(PoiSearcher)NearbySearch: [request_id: %s] not marking cell %s fresh, its places were not cached: %v",
+			context.Value(ContextRequestIdKey), POI.EncodeSearchCell(lat, lng), persistErr)
+		return places, nil
+	}
 	if request.Keyword != "" {
 		utils.LogErrorWithLevel(s.redisClient.SetBrandMapsLastSearchTime(context, lat, lng, request.Keyword, currentTime.Format(time.RFC3339)), utils.LogError)
 	} else {
 		utils.LogErrorWithLevel(s.redisClient.SetMapsLastSearchTime(context, lat, lng, request.PlaceCat, request.PriceLevel, currentTime.Format(time.RFC3339)), utils.LogError)
 	}
-
-	places = append(places, s.persistAndFilterSearchResults(context, request, newPlaces)...)
 
 	return places, nil
 }
@@ -283,7 +296,10 @@ func (s *PoiSearcher) NearbySearch(context context.Context, request *PlaceSearch
 // retire the stale record everywhere), not discard — the previous pre-write filter meant a closed
 // place kept its OPERATIONAL record and cache membership forever. The response filter then keeps
 // closures out of what the caller sees, same as before.
-func (s *PoiSearcher) persistAndFilterSearchResults(ctx context.Context, req *PlaceSearchRequest, newPlaces []POI.Place) []POI.Place {
+//
+// The error reports a write known to have failed. The places are returned regardless: they
+// are good to serve, the caller just must not treat the cache as holding them.
+func (s *PoiSearcher) persistAndFilterSearchResults(ctx context.Context, req *PlaceSearchRequest, newPlaces []POI.Place) ([]POI.Place, error) {
 	if req.Keyword != "" && req.StrictNameMatch {
 		// drop keyword-search results that are merely related to the brand (Google Maps
 		// matches keywords against reviews and other content, not just names) before they
@@ -291,14 +307,28 @@ func (s *PoiSearcher) persistAndFilterSearchResults(ctx context.Context, req *Pl
 		newPlaces = Filter(newPlaces, func(place POI.Place) bool { return MatchesBrandName(place.Name, req.Keyword) })
 	}
 
+	var persistErr error
 	// safeguard on accessing elements in a nil slice
 	if len(newPlaces) > 0 {
 		// update Redis with all the new places obtained, closures included
 		if req.Keyword != "" {
 			s.redisClient.SetPlacesAddGeoLocationsForBrand(ctx, req.Keyword, newPlaces)
 		} else {
-			s.UpdateRedis(ctx, newPlaces)
+			persistErr = s.UpdateRedis(ctx, newPlaces)
 		}
+	}
+
+	if req.Keyword == "" {
+		// Serve only places filed under the requested category. A provider may return a
+		// place whose own type belongs elsewhere (Nearby Search (New) matches a hotel with
+		// a restaurant on an Eatery search): the write above files it under its own
+		// category, so a read of this category's bucket would never return it, and callers
+		// label what they get with the category they asked for. Legacy results always
+		// pass: they are stamped with the searched type, which is of the category.
+		newPlaces = Filter(newPlaces, func(place POI.Place) bool {
+			placeCategory, ok := POI.GetPlaceCategory(place.LocationType)
+			return ok && placeCategory == req.PlaceCat
+		})
 	}
 
 	if !req.IncludeClosedPlaces {
@@ -315,7 +345,7 @@ func (s *PoiSearcher) persistAndFilterSearchResults(ctx context.Context, req *Pl
 		Logger.Debugf("No qualified POI result found in the given location %v, radius %d, and place type: %s. The location may be invalid",
 			req.Location, req.Radius, req.PlaceCat)
 	}
-	return newPlaces
+	return newPlaces, persistErr
 }
 
 // processLocation performs reverse geocoding for precise location to find city-level information and performs geocoding to find precise latitude and longitude values
@@ -371,8 +401,21 @@ func (s *PoiSearcher) searchPlacesWithMaps(ctx context.Context, req *PlaceSearch
 	return places, nil
 }
 
-func (s *PoiSearcher) UpdateRedis(context context.Context, places []POI.Place) {
-	s.redisClient.SetPlacesAddGeoLocations(context, places)
+// UpdateRedis writes a cold category search's places to the cache.
+//
+// It reports a failure only on the merging path, which is the one that can know:
+// the blind upsert logs its own errors and returns nothing.
+func (s *PoiSearcher) UpdateRedis(context context.Context, places []POI.Place) error {
+	if s.mergeOnWrite {
+		// Completes places in place. On failure nothing was written for the failed
+		// batch, which costs a cache miss rather than a damaged record.
+		if err := s.redisClient.MergePlacesAddGeoLocations(context, places); err != nil {
+			return err
+		}
+	} else {
+		s.redisClient.SetPlacesAddGeoLocations(context, places)
+	}
 	requestId := context.Value(ContextRequestIdKey)
 	Logger.Debugf("[request_id: %s]Redis update complete", requestId)
+	return nil
 }

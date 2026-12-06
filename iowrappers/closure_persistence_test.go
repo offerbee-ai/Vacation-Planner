@@ -39,7 +39,7 @@ func TestColdSearchPersistsClosuresButExcludesThemFromResponse(t *testing.T) {
 		Location: POI.Location{Latitude: 37.4, Longitude: -122.1},
 	}
 
-	got := s.persistAndFilterSearchResults(ctx, req, []POI.Place{open, closed})
+	got, _ := s.persistAndFilterSearchResults(ctx, req, []POI.Place{open, closed})
 
 	if len(got) != 1 || got[0].ID != "open-1" {
 		t.Fatalf("response = %+v, want only open-1 (closed places excluded by default)", got)
@@ -91,7 +91,7 @@ func TestIncludeClosedPlacesOptsIntoUnfilteredResults(t *testing.T) {
 		IncludeClosedPlaces: true,
 	}
 
-	got := s.persistAndFilterSearchResults(ctx, req, places)
+	got, _ := s.persistAndFilterSearchResults(ctx, req, places)
 	if len(got) != 2 {
 		t.Fatalf("response has %d places, want 2 — IncludeClosedPlaces opted into everything", len(got))
 	}

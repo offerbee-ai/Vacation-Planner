@@ -370,6 +370,12 @@ func restoreCachedDetails(places []POI.Place, cached map[string]POI.Place) {
 		if !places[i].HasRealOpeningHours() && stored.HasRealOpeningHours() {
 			places[i].Hours = stored.Hours
 		}
+		// The Places API (New) path requests no photos (they would add nothing the
+		// OfferBee wire carries), so without this its upsert would blank a photo an
+		// earlier legacy search stored.
+		if places[i].Photo == (POI.PlacePhoto{}) {
+			places[i].Photo = stored.Photo
+		}
 	}
 }
 
