@@ -223,21 +223,24 @@ func (s *PoiSearcher) NearbySearch(context context.Context, request *PlaceSearch
 
 	// One external search per freshness marker at a time. Two requests that find the same cell
 	// stale within the same few hundred milliseconds (an app that asks twice on launch, two
-	// users in one cell) would otherwise each pay for the full search. The second waits, then
-	// looks again: the first has stamped the cell, so it is answered from the cache with its
-	// own radius and filters. If the first failed or could not cache its results the cell is
-	// still stale and the second searches for itself.
-	unlock, waited, lockErr := s.coldSearches.lock(context, lastSearchMarkerField(request))
+	// users in one cell) would otherwise each pay for the full search. Whoever takes the lock
+	// second looks again: the first has stamped the cell, so it is answered from the cache
+	// with its own radius and filters. If the first failed or could not cache its results
+	// the cell is still stale and the second searches for itself.
+	//
+	// The second look happens on every acquisition, not only after a wait: a request can read
+	// the marker as stale and reach the lock only after the other search has finished and
+	// released it, and nothing tells it that happened. One more cache read per external
+	// search is the price.
+	unlock, lockErr := s.coldSearches.lock(context, lastSearchMarkerField(request))
 	if lockErr != nil {
 		return nil, lockErr
 	}
 	defer unlock()
-	if waited {
-		currentTime = time.Now()
-		savedPlaces, isFresh = s.lookupCachedPlaces(context, request, currentTime)
-		if isFresh {
-			return savedPlaces, nil
-		}
+	currentTime = time.Now()
+	savedPlaces, isFresh = s.lookupCachedPlaces(context, request, currentTime)
+	if isFresh {
+		return savedPlaces, nil
 	}
 
 	// initiate a new external search

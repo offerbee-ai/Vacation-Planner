@@ -4,11 +4,14 @@ import (
 	"context"
 	"errors"
 	"reflect"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/weihesdlegend/Vacation-planner/POI"
+	"go.uber.org/zap"
+	"go.uber.org/zap/zapcore"
 )
 
 // gatedSearchClient is a provider whose nearby searches stay in flight until the
@@ -238,5 +241,49 @@ func TestAWaitingColdSearchStopsWhenItsRequestIsCancelled(t *testing.T) {
 	}
 	if got := provider.calls.Load(); got != 1 {
 		t.Errorf("provider searched %d times, want 1", got)
+	}
+}
+
+// afterFirstCacheLookup runs fn once, right after the first cache lookup NearbySearch
+// logs: the moment a request has decided its cell is stale and not yet asked for
+// the search lock. The lookup's own log line is the only seam at that point.
+func afterFirstCacheLookup(t *testing.T, fn func()) {
+	t.Helper()
+	original := Logger
+	t.Cleanup(func() { Logger = original })
+	var lookups atomic.Int32
+	Logger = original.Desugar().WithOptions(zap.Hooks(func(entry zapcore.Entry) error {
+		if strings.Contains(entry.Message, "redis lookup") && lookups.Add(1) == 1 {
+			fn()
+		}
+		return nil
+	})).Sugar()
+}
+
+// A request can read the marker as stale and then lose the processor until
+// another request's search has finished and let go of the lock. It never waits,
+// yet the cell was searched and stamped under it: it must look at the cache
+// again instead of searching on the strength of what it read before.
+func TestAColdSearchThatReadStaleBeforeAnotherFinishedSearchesNoMore(t *testing.T) {
+	s, ctx := newAddSearchedPlaceFixture(t)
+	provider := &foundPlacesSearchClient{places: []POI.Place{restaurantPlace("diner")}}
+	s.searcher = provider
+
+	afterFirstCacheLookup(t, func() {
+		// The whole of another request, between this one's stale read and its lock.
+		if _, err := s.NearbySearch(ctx, eateryRequestWithin(2000)); err != nil {
+			t.Errorf("interleaved NearbySearch: %v", err)
+		}
+	})
+
+	places, err := s.NearbySearch(ctx, eateryRequestWithin(2000))
+	if err != nil {
+		t.Fatalf("NearbySearch: %v", err)
+	}
+	if got, want := placeIDs(places), []string{"diner"}; !reflect.DeepEqual(got, want) {
+		t.Errorf("served %v, want %v", got, want)
+	}
+	if provider.nearbySearchCalls != 1 {
+		t.Errorf("provider searched %d times, want 1: the cell was already searched and stamped when this request took the lock", provider.nearbySearchCalls)
 	}
 }

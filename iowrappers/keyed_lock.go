@@ -18,9 +18,8 @@ type keyedLockSlot struct {
 }
 
 // lock takes the lock for key, waiting for the current holder if there is one.
-// waited reports whether it had to. It gives up with ctx's error when ctx ends
-// first; unlock is then nil.
-func (k *keyedLock) lock(ctx context.Context, key string) (unlock func(), waited bool, err error) {
+// It gives up with ctx's error when ctx ends first; unlock is then nil.
+func (k *keyedLock) lock(ctx context.Context, key string) (unlock func(), err error) {
 	k.mu.Lock()
 	if k.slots == nil {
 		k.slots = make(map[string]*keyedLockSlot)
@@ -44,17 +43,12 @@ func (k *keyedLock) lock(ctx context.Context, key string) (unlock func(), waited
 
 	select {
 	case slot.held <- struct{}{}:
-	default:
-		waited = true
-		select {
-		case slot.held <- struct{}{}:
-		case <-ctx.Done():
-			leave()
-			return nil, true, ctx.Err()
-		}
+	case <-ctx.Done():
+		leave()
+		return nil, ctx.Err()
 	}
 	return func() {
 		<-slot.held
 		leave()
-	}, waited, nil
+	}, nil
 }
