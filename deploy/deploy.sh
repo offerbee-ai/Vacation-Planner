@@ -1,9 +1,22 @@
 #!/usr/bin/env bash
-# Runs ON the VM as root. Usage: deploy.sh <IMAGE_TAG>
+# Runs ON the VM as root. Usage: deploy.sh <IMAGE_TAG> [ENV_FILE]
+# ENV_FILE is the committed non-secret env for this instance, already copied
+# into /opt/planner: env.production (default) or env.staging.
 set -euo pipefail
 
-IMAGE_TAG="${1:?usage: deploy.sh <image-tag>}"
+IMAGE_TAG="${1:?usage: deploy.sh <image-tag> [env-file]}"
+ENV_SOURCE="${2:-env.production}"
 PLANNER_DIR="/opt/planner"
+# the name is joined into a path read as root; allow only the env.<name> files
+# this repo ships, never a path
+if ! printf '%s' "$ENV_SOURCE" | grep -Eq '^env\.[a-z]+$'; then
+  echo "refusing env file name: ${ENV_SOURCE}" >&2
+  exit 1
+fi
+if [ ! -f "${PLANNER_DIR}/${ENV_SOURCE}" ]; then
+  echo "env file not found: ${PLANNER_DIR}/${ENV_SOURCE}" >&2
+  exit 1
+fi
 METADATA="http://metadata.google.internal/computeMetadata/v1"
 PROJECT_ID="$(curl -sfS -H 'Metadata-Flavor: Google' "$METADATA/project/project-id")"
 REGION="us-west1"
@@ -25,7 +38,7 @@ ENV_FILE="${PLANNER_DIR}/.env"
 PREV_TAG="$(grep -s '^IMAGE_TAG=' "$ENV_FILE" | cut -d= -f2- || true)"
 TMP_ENV="$(mktemp "${PLANNER_DIR}/.env.XXXXXX")"
 trap 'rm -f "$TMP_ENV"' EXIT
-cat "${PLANNER_DIR}/env.production" > "$TMP_ENV"
+cat "${PLANNER_DIR}/${ENV_SOURCE}" > "$TMP_ENV"
 {
   echo "IMAGE_URI=${IMAGE_URI}"
   echo "IMAGE_TAG=${IMAGE_TAG}"
