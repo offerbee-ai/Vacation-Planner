@@ -1,25 +1,31 @@
 #!/usr/bin/env bash
 # One-time GCP infra bootstrap. Idempotent: every create is guarded by a describe.
-# Edit the header, then run: bash deploy/gcp-bootstrap.sh
+# Production (the defaults below):  bash deploy/gcp-bootstrap.sh
+# Staging, a second VM in the same project that shares the registry, secrets,
+# service accounts and firewall rules production already has:
+#   VM_NAME=planner-staging-vm STATIC_IP_NAME=planner-staging-ip \
+#     DOMAIN=geo-staging.offerbee.ai bash deploy/gcp-bootstrap.sh
 set -euo pipefail
 
-PROJECT_ID="offerbee-planner"
-DOMAIN="geo.offerbee.ai"
+PROJECT_ID="${PROJECT_ID:-offerbee-planner}"
+DOMAIN="${DOMAIN:-geo.offerbee.ai}"
 REGION="us-west1"
 ZONE="us-west1-a"
-VM_NAME="planner-vm"
+VM_NAME="${VM_NAME:-planner-vm}"
 AR_REPO="planner"
 RUNTIME_SA_NAME="planner-vm-sa"
 DEPLOYER_SA_NAME="github-deployer"
 WIF_POOL="github"
 WIF_PROVIDER="github-provider"
-STATIC_IP_NAME="planner-ip"
+STATIC_IP_NAME="${STATIC_IP_NAME:-planner-ip}"
 GITHUB_REPO="offerbee-ai/Vacation-Planner"
 SECRET_NAMES=(MAPS_CLIENT_API_KEY GOOGLE_OAUTH_CLIENT_ID GOOGLE_OAUTH_CLIENT_SECRET \
   JWT_SIGNING_SECRET SENDGRID_API_KEY OPENAI_API_KEY GEONAMES_API_KEY \
   AWS_ACCESS_KEY_ID AWS_SECRET_ACCESS_KEY)
 
-gcloud config set project "$PROJECT_ID"
+# scope every gcloud call below to the project without rewriting the
+# operator's own default project
+export CLOUDSDK_CORE_PROJECT="$PROJECT_ID"
 RUNTIME_SA="${RUNTIME_SA_NAME}@${PROJECT_ID}.iam.gserviceaccount.com"
 DEPLOYER_SA="${DEPLOYER_SA_NAME}@${PROJECT_ID}.iam.gserviceaccount.com"
 PROJECT_NUMBER="$(gcloud projects describe "$PROJECT_ID" --format='value(projectNumber)')"
@@ -155,6 +161,7 @@ cat <<SUMMARY
 
 ============================================================
 Bootstrap complete.
+  VM:             ${VM_NAME} (${ZONE})
   Static IP:      ${STATIC_IP}   <- point DNS A record for ${DOMAIN} here
   WIF provider:   ${WIF_PROVIDER_NAME}
   Deployer SA:    ${DEPLOYER_SA}
