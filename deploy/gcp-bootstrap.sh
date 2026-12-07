@@ -59,10 +59,24 @@ for name in "${SECRET_NAMES[@]}"; do
     gcloud secrets create "$name" --replication-policy=automatic
 done
 
+# secret_has_version NAME: true when the secret holds an enabled version. It
+# asks for the version list, never the value. A lookup that fails (expired
+# login, missing permission) stops the script: reading it as "no version"
+# would add a freshly generated JWT signing secret on top of the live one.
+secret_has_version() {
+  local versions
+  if ! versions="$(gcloud secrets versions list "$1" --filter='state=ENABLED' \
+    --limit=1 --format='value(name)')"; then
+    echo "could not list versions of secret $1; stopping before seeding anything" >&2
+    exit 1
+  fi
+  [ -n "$versions" ]
+}
+
 # seed_secret NAME VALUE: adds a version only if the secret has none yet,
 # so reruns never overwrite real values.
 seed_secret() {
-  if ! gcloud secrets versions access latest --secret="$1" >/dev/null 2>&1; then
+  if ! secret_has_version "$1"; then
     printf '%s' "$2" | gcloud secrets versions add "$1" --data-file=-
   fi
 }
@@ -72,7 +86,7 @@ seed_secret JWT_SIGNING_SECRET "$(openssl rand -base64 48 | tr -d '\n')"
 
 # MAPS_CLIENT_API_KEY is required for core search: taken from the
 # environment, or prompted for when running interactively.
-if ! gcloud secrets versions access latest --secret=MAPS_CLIENT_API_KEY >/dev/null 2>&1; then
+if ! secret_has_version MAPS_CLIENT_API_KEY; then
   if [ -n "${MAPS_CLIENT_API_KEY:-}" ]; then
     seed_secret MAPS_CLIENT_API_KEY "$MAPS_CLIENT_API_KEY"
   elif [ -t 0 ]; then
