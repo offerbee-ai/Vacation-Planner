@@ -17,10 +17,12 @@ on:
 permissions:
   contents: read
 
-# one deploy at a time per target; production and staging do not wait on
-# each other
+# One deploy at a time per target; production and staging do not wait on each
+# other. main keeps the group name it had before staging existed, so a
+# production deploy still running from the older workflow file and the first
+# one from this file queue instead of running side by side.
 concurrency:
-  group: deploy-${{ github.ref_name }}
+  group: deploy-${{ github.ref_name == 'main' && 'production' || 'staging' }}
   cancel-in-progress: false
 
 jobs:
