@@ -25,6 +25,25 @@ SECRET_NAMES=(MAPS_CLIENT_API_KEY GOOGLE_OAUTH_CLIENT_ID GOOGLE_OAUTH_CLIENT_SEC
   JWT_SIGNING_SECRET SENDGRID_API_KEY OPENAI_API_KEY GEONAMES_API_KEY \
   AWS_ACCESS_KEY_ID AWS_SECRET_ACCESS_KEY APPLE_MAPS_PRIVATE_KEY)
 
+# secret_source NAME: the Secret Manager secret that variable NAME is read
+# from. It is NAME itself unless this instance's env file carries
+# SECRET_SOURCE_<NAME>=<secret>, which is how staging gets its own Maps key
+# while every other secret stays shared with production.
+secret_source() {
+  local override
+  override="$(sed -n "s/^SECRET_SOURCE_${1}=//p" "${PLANNER_DIR}/${ENV_SOURCE}" | tail -n 1)"
+  if [ -z "$override" ]; then
+    printf '%s' "$1"
+    return 0
+  fi
+  # the name is joined into a URL; allow only what a secret id can contain
+  if ! printf '%s' "$override" | grep -Eq '^[A-Za-z0-9_-]+$'; then
+    echo "refusing secret name for ${1}: ${override}" >&2
+    return 1
+  fi
+  printf '%s' "$override"
+}
+
 token() {
   curl -sfS -H 'Metadata-Flavor: Google' \
     "$METADATA/instance/service-accounts/default/token" | jq -r .access_token
@@ -38,17 +57,19 @@ ENV_FILE="${PLANNER_DIR}/.env"
 PREV_TAG="$(grep -s '^IMAGE_TAG=' "$ENV_FILE" | cut -d= -f2- || true)"
 TMP_ENV="$(mktemp "${PLANNER_DIR}/.env.XXXXXX")"
 trap 'rm -f "$TMP_ENV"' EXIT
-cat "${PLANNER_DIR}/${ENV_SOURCE}" > "$TMP_ENV"
+# SECRET_SOURCE_* lines steer this script, not the service: keep them out of .env
+grep -v '^SECRET_SOURCE_' "${PLANNER_DIR}/${ENV_SOURCE}" > "$TMP_ENV"
 {
   echo "IMAGE_URI=${IMAGE_URI}"
   echo "IMAGE_TAG=${IMAGE_TAG}"
 } >> "$TMP_ENV"
 ACCESS_TOKEN="$(token)"
 for name in "${SECRET_NAMES[@]}"; do
+  source_name="$(secret_source "$name")"
   if ! value="$(curl -sfS -H "Authorization: Bearer ${ACCESS_TOKEN}" \
-    "https://secretmanager.googleapis.com/v1/projects/${PROJECT_ID}/secrets/${name}/versions/latest:access" \
+    "https://secretmanager.googleapis.com/v1/projects/${PROJECT_ID}/secrets/${source_name}/versions/latest:access" \
     | jq -r .payload.data | base64 -d)"; then
-    echo "failed to fetch secret: ${name}" >&2
+    echo "failed to fetch secret: ${source_name} (for ${name})" >&2
     exit 1
   fi
   echo "${name}=${value}" >> "$TMP_ENV"

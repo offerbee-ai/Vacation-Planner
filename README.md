@@ -196,8 +196,10 @@ Pushing a branch deploys it through `.github/workflows/deploy.yml`:
 
 * Work lands on `preview` first and reaches `main` by a `preview` -> `main`
   pull request.
-* Each instance has its own VM and its own Redis; both read the same secrets
-  from Secret Manager and pull images from the same Artifact Registry repo.
+* Each instance has its own VM and its own Redis; both pull images from the
+  same Artifact Registry repo and read the same secrets from Secret Manager,
+  except where an env file redirects one with `SECRET_SOURCE_<NAME>=<secret>`.
+  Staging does that for the Maps key, which is restricted to one server IP.
 * Non-secret settings are the committed env files above, so changing a flag is
   a commit to the matching file.
 * `deploy/gcp-bootstrap.sh` creates the infrastructure; its header shows how to
