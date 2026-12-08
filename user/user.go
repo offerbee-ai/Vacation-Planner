@@ -1,6 +1,7 @@
 package user
 
 import (
+	"fmt"
 	"time"
 
 	"github.com/vmihailenco/msgpack"
@@ -38,6 +39,35 @@ type PasswordResetRequest struct {
 	Email            string `json:"email"`
 	VerificationCode string `json:"code"`
 	NewPassword      string `json:"new_password"`
+}
+
+// View, Credential and PasswordResetRequest carry a password hash, a plaintext
+// password, or a reset code, and log lines print them whole ("user view %+v").
+// Each therefore formats itself, for every verb and whether passed by value,
+// by pointer or inside another struct, with the secret left out. Only how they
+// print changes: JSON and msgpack encoding still carry every field.
+
+// secretMark says whether a secret is set without showing it.
+func secretMark(secret string) string {
+	if secret == "" {
+		return "(none)"
+	}
+	return "[redacted]"
+}
+
+func (v View) Format(f fmt.State, _ rune) {
+	_, _ = fmt.Fprintf(f, "user.View{ID:%q Username:%q Email:%q Password:%s UserLevel:%q LastLoginTime:%q IsSavedPlans:%t}",
+		v.ID, v.Username, v.Email, secretMark(v.Password), v.UserLevel, v.LastLoginTime, v.IsSavedPlans)
+}
+
+func (c Credential) Format(f fmt.State, _ rune) {
+	_, _ = fmt.Fprintf(f, "user.Credential{Username:%q Email:%q Password:%s WithOAuth:%t}",
+		c.Username, c.Email, secretMark(c.Password), c.WithOAuth)
+}
+
+func (r PasswordResetRequest) Format(f fmt.State, _ rune) {
+	_, _ = fmt.Fprintf(f, "user.PasswordResetRequest{Email:%q VerificationCode:%s NewPassword:%s}",
+		r.Email, secretMark(r.VerificationCode), secretMark(r.NewPassword))
 }
 
 type PersonalFavorites struct {
