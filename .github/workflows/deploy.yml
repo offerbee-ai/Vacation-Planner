@@ -1,8 +1,12 @@
 name: Deploy
 
+# The branch decides the target, for a push and for a manual run alike:
+#   main    -> production  (vars.GCP_VM,         deploy/env.production)
+#   preview -> staging     (vars.GCP_VM_STAGING, deploy/env.staging)
+# Any other ref is refused.
 on:
   push:
-    branches: [main]
+    branches: [main, preview]
   workflow_dispatch:
     inputs:
       tag:
@@ -13,8 +17,12 @@ on:
 permissions:
   contents: read
 
+# One deploy at a time per target; production and staging do not wait on each
+# other. main keeps the group name it had before staging existed, so a
+# production deploy still running from the older workflow file and the first
+# one from this file queue instead of running side by side.
 concurrency:
-  group: deploy-production
+  group: deploy-${{ github.ref_name == 'main' && 'production' || 'staging' }}
   cancel-in-progress: false
 
 jobs:
@@ -32,6 +40,32 @@ jobs:
         with:
           # the workflow never pushes git; don't leave the token in .git/config
           persist-credentials: false
+
+      - name: Resolve deploy target
+        id: target
+        env:
+          REF_NAME: ${{ github.ref_name }}
+          VM_PRODUCTION: ${{ vars.GCP_VM }}
+          VM_STAGING: ${{ vars.GCP_VM_STAGING }}
+        run: |
+          case "$REF_NAME" in
+            main)    name=production; vm="$VM_PRODUCTION"; env_file=env.production ;;
+            preview) name=staging;    vm="$VM_STAGING";    env_file=env.staging ;;
+            *)
+              echo "refusing to deploy from $REF_NAME: only main and preview deploy" >&2
+              exit 1
+              ;;
+          esac
+          if [ -z "$vm" ]; then
+            echo "no VM configured for $name: set the repository variable" >&2
+            exit 1
+          fi
+          {
+            echo "name=$name"
+            echo "vm=$vm"
+            echo "env_file=$env_file"
+          } >> "$GITHUB_OUTPUT"
+          echo "Deploying to $name ($vm) with deploy/$env_file" >> "$GITHUB_STEP_SUMMARY"
 
       - name: Resolve and validate image tag
         id: tag
@@ -71,7 +105,8 @@ jobs:
       - name: Deploy to VM over IAP
         env:
           ZONE: ${{ vars.GCP_ZONE }}
-          VM: ${{ vars.GCP_VM }}
+          VM: ${{ steps.target.outputs.vm }}
+          ENV_FILE: ${{ steps.target.outputs.env_file }}
           TAG: ${{ steps.tag.outputs.tag }}
         run: |
           set -euo pipefail
@@ -95,7 +130,7 @@ jobs:
 
           # scp lands the files in the deployer's home dir, which is also the
           # working dir of every ssh --command below, so bare names resolve.
-          staged='docker-compose.prod.yml Caddyfile env.production deploy.sh'
+          staged="docker-compose.prod.yml Caddyfile ${ENV_FILE} deploy.sh"
           # remove staged files on every exit path (success or failure), so a
           # partial run never leaves them in the deployer's home directory
           cleanup() { ssh_vm --command="rm -f $staged" >/dev/null 2>&1 || true; }
@@ -104,7 +139,7 @@ jobs:
           # warm up the OS Login key (idempotent) so the real steps do not race
           retry ssh_vm --command='true'
           retry gcloud compute scp deploy/docker-compose.prod.yml deploy/Caddyfile \
-            deploy/env.production deploy/deploy.sh \
+            "deploy/${ENV_FILE}" deploy/deploy.sh \
             "$VM":./ --zone "$ZONE" --tunnel-through-iap
           # deployment itself runs once — not retried
-          ssh_vm --command="sudo cp $staged /opt/planner/ && sudo bash /opt/planner/deploy.sh ${TAG}"
+          ssh_vm --command="sudo cp $staged /opt/planner/ && sudo bash /opt/planner/deploy.sh ${TAG} ${ENV_FILE}"

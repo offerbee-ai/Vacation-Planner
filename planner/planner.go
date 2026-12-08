@@ -1210,6 +1210,13 @@ func (p *MyPlanner) aboutPage(ctx *gin.Context) {
 // when users click on the reset password button this handler requests mailer to send password reset emails
 func (p *MyPlanner) resetPasswordHandler(ctx *gin.Context) {
 	logger := iowrappers.Logger
+	// Only production and testing have a mailer (see Init). Elsewhere there is
+	// nothing to send with -- and staging holds a copy of production's users,
+	// who must not be mailed a reset link that points at staging.
+	if p.Mailer == nil {
+		ctx.JSON(http.StatusServiceUnavailable, gin.H{"error": fmt.Sprintf("email is not available in the %s environment", p.Environment)})
+		return
+	}
 	email := ctx.DefaultQuery("email", "")
 	if email != "" {
 		logger.Infof("resetting password for view email %s", email)

@@ -1,25 +1,36 @@
 #!/usr/bin/env bash
 # One-time GCP infra bootstrap. Idempotent: every create is guarded by a describe.
-# Edit the header, then run: bash deploy/gcp-bootstrap.sh
+# Production (the defaults below):  bash deploy/gcp-bootstrap.sh
+# Staging, a second VM in the same project that shares the registry, secrets,
+# service accounts and firewall rules production already has:
+#   VM_NAME=planner-staging-vm STATIC_IP_NAME=planner-staging-ip \
+#     DOMAIN=geo-staging.offerbee.ai ENV_FILE=deploy/env.staging \
+#     bash deploy/gcp-bootstrap.sh
+# ENV_FILE is the instance's committed env file. A secret it redirects with
+# SECRET_SOURCE_<NAME>=<secret> is created here but never given a value: the
+# summary lists the ones the first deploy still needs.
 set -euo pipefail
 
-PROJECT_ID="offerbee-planner"
-DOMAIN="geo.offerbee.ai"
+PROJECT_ID="${PROJECT_ID:-offerbee-planner}"
+DOMAIN="${DOMAIN:-geo.offerbee.ai}"
 REGION="us-west1"
 ZONE="us-west1-a"
-VM_NAME="planner-vm"
+VM_NAME="${VM_NAME:-planner-vm}"
 AR_REPO="planner"
 RUNTIME_SA_NAME="planner-vm-sa"
 DEPLOYER_SA_NAME="github-deployer"
 WIF_POOL="github"
 WIF_PROVIDER="github-provider"
-STATIC_IP_NAME="planner-ip"
+STATIC_IP_NAME="${STATIC_IP_NAME:-planner-ip}"
+ENV_FILE="${ENV_FILE:-deploy/env.production}"
 GITHUB_REPO="offerbee-ai/Vacation-Planner"
 SECRET_NAMES=(MAPS_CLIENT_API_KEY GOOGLE_OAUTH_CLIENT_ID GOOGLE_OAUTH_CLIENT_SECRET \
   JWT_SIGNING_SECRET SENDGRID_API_KEY OPENAI_API_KEY GEONAMES_API_KEY \
   AWS_ACCESS_KEY_ID AWS_SECRET_ACCESS_KEY)
 
-gcloud config set project "$PROJECT_ID"
+# scope every gcloud call below to the project without rewriting the
+# operator's own default project
+export CLOUDSDK_CORE_PROJECT="$PROJECT_ID"
 RUNTIME_SA="${RUNTIME_SA_NAME}@${PROJECT_ID}.iam.gserviceaccount.com"
 DEPLOYER_SA="${DEPLOYER_SA_NAME}@${PROJECT_ID}.iam.gserviceaccount.com"
 PROJECT_NUMBER="$(gcloud projects describe "$PROJECT_ID" --format='value(projectNumber)')"
@@ -53,10 +64,34 @@ for name in "${SECRET_NAMES[@]}"; do
     gcloud secrets create "$name" --replication-policy=automatic
 done
 
+# The instance's own secrets: what its env file points variables at with
+# SECRET_SOURCE_<NAME>=<secret> (deploy.sh reads the variable from that secret).
+# Each holds a value made for this instance alone, such as a Maps key that
+# allows only its IP, so they are created empty and filled in by hand.
+INSTANCE_SECRETS="$(sed -n 's/^SECRET_SOURCE_[A-Z0-9_]*=//p' "$ENV_FILE")"
+for name in $INSTANCE_SECRETS; do
+  gcloud secrets describe "$name" >/dev/null 2>&1 || \
+    gcloud secrets create "$name" --replication-policy=automatic
+done
+
+# secret_has_version NAME: true when the secret holds an enabled version. It
+# asks for the version list, never the value. A lookup that fails (expired
+# login, missing permission) stops the script: reading it as "no version"
+# would add a freshly generated JWT signing secret on top of the live one.
+secret_has_version() {
+  local versions
+  if ! versions="$(gcloud secrets versions list "$1" --filter='state=ENABLED' \
+    --limit=1 --format='value(name)')"; then
+    echo "could not list versions of secret $1; stopping before seeding anything" >&2
+    exit 1
+  fi
+  [ -n "$versions" ]
+}
+
 # seed_secret NAME VALUE: adds a version only if the secret has none yet,
 # so reruns never overwrite real values.
 seed_secret() {
-  if ! gcloud secrets versions access latest --secret="$1" >/dev/null 2>&1; then
+  if ! secret_has_version "$1"; then
     printf '%s' "$2" | gcloud secrets versions add "$1" --data-file=-
   fi
 }
@@ -66,7 +101,7 @@ seed_secret JWT_SIGNING_SECRET "$(openssl rand -base64 48 | tr -d '\n')"
 
 # MAPS_CLIENT_API_KEY is required for core search: taken from the
 # environment, or prompted for when running interactively.
-if ! gcloud secrets versions access latest --secret=MAPS_CLIENT_API_KEY >/dev/null 2>&1; then
+if ! secret_has_version MAPS_CLIENT_API_KEY; then
   if [ -n "${MAPS_CLIENT_API_KEY:-}" ]; then
     seed_secret MAPS_CLIENT_API_KEY "$MAPS_CLIENT_API_KEY"
   elif [ -t 0 ]; then
@@ -149,12 +184,18 @@ gcloud compute disks describe "$VM_NAME" --zone="$ZONE" \
   gcloud compute disks add-resource-policies "$VM_NAME" --zone="$ZONE" \
     --resource-policies=planner-daily-snap
 
+SECRETS_WITHOUT_VALUE=""
+for name in $INSTANCE_SECRETS; do
+  secret_has_version "$name" || SECRETS_WITHOUT_VALUE="${SECRETS_WITHOUT_VALUE} ${name}"
+done
+
 WIF_PROVIDER_NAME="$(gcloud iam workload-identity-pools providers describe "$WIF_PROVIDER" \
   --location=global --workload-identity-pool="$WIF_POOL" --format='value(name)')"
 cat <<SUMMARY
 
 ============================================================
 Bootstrap complete.
+  VM:             ${VM_NAME} (${ZONE})
   Static IP:      ${STATIC_IP}   <- point DNS A record for ${DOMAIN} here
   WIF provider:   ${WIF_PROVIDER_NAME}
   Deployer SA:    ${DEPLOYER_SA}
@@ -162,3 +203,14 @@ Bootstrap complete.
 Next: add secret values (Task 5, step 3), then first deploy (Task 6).
 ============================================================
 SUMMARY
+
+if [ -n "$SECRETS_WITHOUT_VALUE" ]; then
+  cat <<NEEDED
+The first deploy of ${VM_NAME} fails until each of these has a value:
+$(for name in $SECRETS_WITHOUT_VALUE; do echo "  ${name}"; done)
+Add one with:
+  printf '%s' 'VALUE' | gcloud secrets versions add NAME --project=${PROJECT_ID} --data-file=-
+A Maps key belongs to this instance alone: restrict it to ${STATIC_IP} and to
+the APIs the service calls (Places, Places (New), Geocoding).
+NEEDED
+fi

@@ -184,11 +184,26 @@ search and logs `placesnew: falling back to legacy`.
   Note that using `localhost` for redis URL does not work.
 * To stop the containers, use the command `docker-compose stop`.
 
-## Production Deployment
+## Deployment
 
-* The service can be deployed on any service platform.
-  Particularly we have configured the code base and been deploying the service to Heroku.
-* For deployment to Heroku, simply execute `git push heroku master`.
+The service runs on Google Cloud VMs (Docker Compose: Caddy, the app, Redis).
+Pushing a branch deploys it through `.github/workflows/deploy.yml`:
+
+| Branch    | Instance   | Domain                    | Env file                |
+| --------- | ---------- | ------------------------- | ----------------------- |
+| `preview` | staging    | `geo-staging.offerbee.ai` | `deploy/env.staging`    |
+| `main`    | production | `geo.offerbee.ai`         | `deploy/env.production` |
+
+* Work lands on `preview` first and reaches `main` by a `preview` -> `main`
+  pull request.
+* Each instance has its own VM and its own Redis; both pull images from the
+  same Artifact Registry repo and read the same secrets from Secret Manager,
+  except where an env file redirects one with `SECRET_SOURCE_<NAME>=<secret>`.
+  Staging does that for the Maps key, which is restricted to one server IP.
+* Non-secret settings are the committed env files above, so changing a flag is
+  a commit to the matching file.
+* `deploy/gcp-bootstrap.sh` creates the infrastructure; its header shows how to
+  run it for either instance.
 
 ## Future Development Plans
 
