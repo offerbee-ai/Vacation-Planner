@@ -15,7 +15,8 @@ import (
 	"github.com/weihesdlegend/Vacation-planner/placesnew"
 )
 
-// fakePlacesNewAPI records every request and answers per included type.
+// fakePlacesNewAPI records every request and answers it as Google does: the results
+// of every included type, each place once, cut to one page of MaxResultCount.
 type fakePlacesNewAPI struct {
 	mu       sync.Mutex
 	requests []placesnew.SearchNearbyRequest
@@ -27,14 +28,20 @@ func (f *fakePlacesNewAPI) SearchNearby(_ context.Context, req placesnew.SearchN
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.requests = append(f.requests, req)
-	if len(req.IncludedTypes) != 1 {
-		return nil, errors.New("fake: expected exactly one included type")
+	var page []placesnew.Place
+	seen := make(map[string]bool)
+	for _, searched := range req.IncludedTypes {
+		if err := f.errs[searched]; err != nil {
+			return nil, err
+		}
+		for _, place := range f.results[searched] {
+			if !seen[place.ID] && len(page) < req.MaxResultCount {
+				seen[place.ID] = true
+				page = append(page, place)
+			}
+		}
 	}
-	searched := req.IncludedTypes[0]
-	if err := f.errs[searched]; err != nil {
-		return nil, err
-	}
-	return f.results[searched], nil
+	return page, nil
 }
 
 func (f *fakePlacesNewAPI) requestCount() int {
@@ -595,6 +602,55 @@ func TestPlacesNewNearbySearchAnswersShortWhenNoTypeFilledItsPage(t *testing.T) 
 	}
 	if len(places) != placesNewMaxResultCount-1+3+2 {
 		t.Errorf("returned %d places, want all %d found", len(places), placesNewMaxResultCount-1+3+2)
+	}
+}
+
+func visitRequest(minNumResults uint) *PlaceSearchRequest {
+	return &PlaceSearchRequest{PlaceCat: POI.PlaceCategoryVisit, Radius: 8000, MinNumResults: minNumResults}
+}
+
+// Google bills per request, so a Visit search names several types in each.
+func TestPlacesNewNearbySearchGroupsVisitTypes(t *testing.T) {
+	api := &fakePlacesNewAPI{}
+	client := newPlacesNewClientForTest(api)
+
+	if _, err := client.NearbySearch(context.Background(), visitRequest(20)); err != nil {
+		t.Fatalf("NearbySearch: %v", err)
+	}
+
+	var searched []string
+	for _, req := range api.requests {
+		searched = append(searched, strings.Join(req.IncludedTypes, "+"))
+	}
+	sort.Strings(searched)
+	want := []string{
+		"amusement_park+movie_theater+bowling_alley+zoo+aquarium+stadium",
+		"art_gallery+museum+tourist_attraction",
+		"park",
+	}
+	if !reflect.DeepEqual(searched, want) {
+		t.Errorf("searched %v, want %v", searched, want)
+	}
+}
+
+// Types that share a request share its page: 19 museums and 3 galleries fill one page
+// of 20 between them, so two of those places are missing and only paging can find them.
+func TestPlacesNewNearbySearchAsksForPagingWhenAGroupFillsItsPageTogether(t *testing.T) {
+	api := &fakePlacesNewAPI{results: map[string][]placesnew.Place{
+		"museum":      apiPlaces("museum", "museum", placesNewMaxResultCount-1),
+		"art_gallery": apiPlaces("gallery", "art_gallery", 3),
+		"park":        apiPlaces("park", "park", 2),
+	}}
+	client := newPlacesNewClientForTest(api)
+
+	if _, err := client.NearbySearch(context.Background(), visitRequest(40)); !errors.Is(err, ErrPlacesNewNeedsPaging) {
+		t.Fatalf("err = %v, want ErrPlacesNewNeedsPaging", err)
+	}
+
+	// OfferBee asks for 20 per category, which any full page meets, so its searches
+	// are answered from the grouped request and never pay for a legacy search.
+	if _, err := client.NearbySearch(context.Background(), visitRequest(20)); err != nil {
+		t.Fatalf("a request for 20: %v, want it answered without paging", err)
 	}
 }
 

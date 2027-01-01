@@ -14,8 +14,8 @@ import (
 
 const (
 	// placesNewMaxResultCount is the most places one Nearby Search (New) returns.
-	// The API has no pagination, so this is also the coverage per searched type —
-	// the same as the single legacy page of 20 a cold search reads today.
+	// The API has no pagination, so this is also the coverage per request, shared by
+	// every type in the request's group (POI.GetPlaceTypeGroups).
 	placesNewMaxResultCount = 20
 
 	// placesNewMaxRadiusMeters is the API's upper bound on the search circle.
@@ -48,12 +48,12 @@ const (
 
 // ErrPlacesNewNeedsPaging reports a search the API answered but only paging could
 // complete: it returned fewer results than the request's minimum, and at least one
-// searched type returned a full page, so more of that type exist.
+// group of searched types returned a full page, so more of those types exist.
 //
 // Nearby Search (New) cannot page and the legacy client can, so the router hands
 // such a search to legacy. Returning the short answer instead would have the
 // caller stamp it fresh and hide the remaining places for the refresh window. The
-// room left in other types' pages does not help: each type has its own limit.
+// room left in other groups' pages does not help: each request has its own limit.
 //
 // Results are counted the way the legacy client counts them when it decides
 // whether to fetch another page: every result returned, before deduplication and
@@ -109,7 +109,8 @@ func NewPlacesNewClient(api placesNewAPI) *PlacesNewClient {
 
 // NearbySearch serves a category request (request.Keyword == "").
 //
-// It issues one request per searched type of the category. If any of them fails
+// It issues one request per group of searched types (POI.GetPlaceTypeGroups), since
+// Google bills each request however many types it names. If any of them fails
 // the whole search fails and no places are returned: the caller stamps a
 // successful search fresh for MinMapsResultRefreshDuration, so a partial result
 // must not look like a complete one. For the same reason it returns
@@ -118,8 +119,8 @@ func (c *PlacesNewClient) NearbySearch(ctx context.Context, request *PlaceSearch
 	if request.Keyword != "" {
 		return nil, errors.New("placesnew: keyword searches are not supported by Nearby Search (New)")
 	}
-	placeTypes := POI.GetPlaceTypes(request.PlaceCat)
-	if len(placeTypes) == 0 {
+	typeGroups := POI.GetPlaceTypeGroups(request.PlaceCat)
+	if len(typeGroups) == 0 {
 		return nil, fmt.Errorf("placesnew: category %q has no searched place types", request.PlaceCat)
 	}
 
@@ -132,11 +133,11 @@ func (c *PlacesNewClient) NearbySearch(ctx context.Context, request *PlaceSearch
 		err    error
 	}
 	// Each goroutine writes only its own slot, so no further synchronization is needed.
-	fetched := make([]fetchResult, len(placeTypes))
+	fetched := make([]fetchResult, len(typeGroups))
 	var wg sync.WaitGroup
-	for i, placeType := range placeTypes {
+	for i, typeGroup := range typeGroups {
 		wg.Add(1)
-		go func(i int, placeType POI.LocationType) {
+		go func(i int, typeGroup []POI.LocationType) {
 			defer wg.Done()
 			select {
 			case c.sem <- struct{}{}:
@@ -145,28 +146,28 @@ func (c *PlacesNewClient) NearbySearch(ctx context.Context, request *PlaceSearch
 				fetched[i].err = searchCtx.Err()
 				return
 			}
-			fetched[i].places, fetched[i].err = c.api.SearchNearby(searchCtx, c.searchRequest(request, placeType))
-		}(i, placeType)
+			fetched[i].places, fetched[i].err = c.api.SearchNearby(searchCtx, c.searchRequest(request, typeGroup))
+		}(i, typeGroup)
 	}
 	wg.Wait()
 
-	for i, placeType := range placeTypes {
+	for i, typeGroup := range typeGroups {
 		if fetched[i].err != nil {
-			return nil, fmt.Errorf("placesnew: nearby search for place type %s: %w", placeType, fetched[i].err)
+			return nil, fmt.Errorf("placesnew: nearby search for place types %v: %w", typeGroup, fetched[i].err)
 		}
 	}
 
-	// Parse in GetPlaceTypes order so the output order and the cross-type dedup are
+	// Parse in group order so the output order and the cross-group dedup are
 	// deterministic regardless of which request finished first.
 	places := make([]POI.Place, 0)
 	seen := make(map[string]bool)
 	unresolved := make(map[string]int)
-	var fullPageTypes []POI.LocationType
+	var fullPageGroups [][]POI.LocationType
 	returned := 0
-	for i := range placeTypes {
+	for i := range typeGroups {
 		returned += len(fetched[i].places)
 		if len(fetched[i].places) >= placesNewMaxResultCount {
-			fullPageTypes = append(fullPageTypes, placeTypes[i])
+			fullPageGroups = append(fullPageGroups, typeGroups[i])
 		}
 		for _, result := range fetched[i].places {
 			if seen[result.ID] {
@@ -189,19 +190,23 @@ func (c *PlacesNewClient) NearbySearch(ctx context.Context, request *PlaceSearch
 		}
 	}
 
-	if uint(returned) < request.MinNumResults && len(fullPageTypes) > 0 {
+	if uint(returned) < request.MinNumResults && len(fullPageGroups) > 0 {
 		return nil, fmt.Errorf("placesnew: category %s returned %d results of the %d asked for and place types %v returned a full page: %w",
-			request.PlaceCat, returned, request.MinNumResults, fullPageTypes, ErrPlacesNewNeedsPaging)
+			request.PlaceCat, returned, request.MinNumResults, fullPageGroups, ErrPlacesNewNeedsPaging)
 	}
 
 	Logger.Infof("placesnew: nearby search category=%s requests=%d places=%d unresolved=%d unresolvedPrimaryTypes=%v duration=%s",
-		request.PlaceCat, len(placeTypes), len(places), countValues(unresolved), unresolved, time.Since(startTime))
+		request.PlaceCat, len(typeGroups), len(places), countValues(unresolved), unresolved, time.Since(startTime))
 	return places, nil
 }
 
-func (c *PlacesNewClient) searchRequest(request *PlaceSearchRequest, placeType POI.LocationType) placesnew.SearchNearbyRequest {
+func (c *PlacesNewClient) searchRequest(request *PlaceSearchRequest, typeGroup []POI.LocationType) placesnew.SearchNearbyRequest {
+	includedTypes := make([]string, len(typeGroup))
+	for i, placeType := range typeGroup {
+		includedTypes[i] = string(placeType)
+	}
 	return placesnew.SearchNearbyRequest{
-		IncludedTypes: []string{string(placeType)},
+		IncludedTypes: includedTypes,
 		Center: placesnew.LatLng{
 			Latitude:  request.Location.Latitude,
 			Longitude: request.Location.Longitude,

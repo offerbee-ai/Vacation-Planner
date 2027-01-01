@@ -170,12 +170,17 @@ the search response and so needs no per-place Place Details call.
   `MAPS_CLIENT_API_KEY`, which must then have Places API (New) enabled on its
   project and allowed by its API restrictions.
 
+Google bills each request however many place types it names, so a cold Visit
+search asks for its ten types in three requests (`POI.GetPlaceTypeGroups`). Every
+other category sends one request per type. Covering every category takes 17
+requests. Each request returns at most 20 places, shared by the types it names.
+
 Brand search (`POST /v1/nearby-places`), place search and geocoding stay on the
 legacy API. So do eatery searches at price level 3 or 4 (trip planning), because
 Nearby Search (New) has no price filter. A search the new API answers with fewer
-results than requested while one of its place types returned a full page of 20 is
-redone on the legacy API, which can page. Any Places API (New) error falls back to the legacy API for that
-search and logs `placesnew: falling back to legacy`.
+results than requested while one of its requests returned a full page of 20 is
+redone on the legacy API, which can page. Any Places API (New) error falls back to
+the legacy API for that search and logs `placesnew: falling back to legacy`.
 
 ## Running with Docker Compose
 
