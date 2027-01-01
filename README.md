@@ -170,6 +170,11 @@ the search response and so needs no per-place Place Details call.
   `MAPS_CLIENT_API_KEY`, which must then have Places API (New) enabled on its
   project and allowed by its API restrictions.
 
+Google bills each request however many place types it names, so a cold search
+asks for related types together (`POI.GetPlaceTypeGroups`): 11 requests to cover
+every category, not one for each of the 24 types. Each request returns at most
+20 places, shared by the types in its group.
+
 Brand search (`POST /v1/nearby-places`), place search and geocoding stay on the
 legacy API. So do eatery searches at price level 3 or 4 (trip planning), because
 Nearby Search (New) has no price filter. A search the new API answers with fewer

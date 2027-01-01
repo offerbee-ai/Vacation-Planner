@@ -227,6 +227,49 @@ func GetPlaceTypes(placeCat PlaceCategory) (placeTypes []LocationType) {
 	return
 }
 
+// GetPlaceTypeGroups splits GetPlaceTypes(placeCat) into the sets a Places API (New) search
+// asks for together. That API takes several types in one request and bills per request, so each
+// group costs one call where each type used to. Together the groups are GetPlaceTypes exactly:
+// grouping changes how many calls a search makes, never which types it covers.
+//
+// The price of a group is coverage: one request returns at most 20 places however many types it
+// names, ranked by popularity across all of them. So a type that alone fills a page in a busy
+// area and that people look for by itself (restaurant, supermarket, store, lodging, pharmacy)
+// keeps its own request, and only types that are scarce or near-duplicates share one.
+//
+// The legacy API takes a single type per request and keeps using GetPlaceTypes.
+func GetPlaceTypeGroups(placeCat PlaceCategory) [][]LocationType {
+	switch placeCat {
+	case PlaceCategoryVisit:
+		return [][]LocationType{
+			{LocationTypePark, LocationTypeGallery, LocationTypeMuseum, LocationTypeTouristAttraction},
+			// Venues a search circle holds only a few of.
+			{LocationTypeAmusementPark, LocationTypeMovieTheater, LocationTypeBowlingAlley,
+				LocationTypeZoo, LocationTypeAquarium, LocationTypeStadium},
+		}
+	case PlaceCategoryEatery:
+		return [][]LocationType{
+			{LocationTypeCafe, LocationTypeBakery},
+			{LocationTypeRestaurant},
+			{LocationTypeBar, LocationTypeMealTakeaway},
+		}
+	case PlaceCategoryShopping:
+		return [][]LocationType{
+			{LocationTypeShoppingMall, LocationTypeDepartmentStore, LocationTypeClothingStore},
+			{LocationTypeSupermarket},
+			{LocationTypeStore},
+		}
+	case PlaceCategoryLodging:
+		return [][]LocationType{{LocationTypeLodging}}
+	case PlaceCategoryWellness:
+		return [][]LocationType{
+			{LocationTypeGym, LocationTypeSpa},
+			{LocationTypePharmacy},
+		}
+	}
+	return nil
+}
+
 // AllPlaceCategories enumerates every place category. It is the single source of truth for
 // "what categories exist": ParsePlaceCategory validates against it, and callers that must touch
 // every category's geo bucket (e.g. deleting a place that may be filed under several) iterate
