@@ -227,6 +227,36 @@ func GetPlaceTypes(placeCat PlaceCategory) (placeTypes []LocationType) {
 	return
 }
 
+// GetPlaceTypeGroups splits GetPlaceTypes(placeCat) into the sets a Places API (New) search
+// asks for together. That API takes several types in one request and bills per request, so each
+// group costs one call where each type used to. Together the groups are GetPlaceTypes exactly:
+// grouping changes how many calls a search makes, never which types it covers.
+//
+// The price of a group is coverage: one request returns at most 20 places however many types it
+// names, ranked by popularity across all of them. Callers keep the places nearest the user, so a
+// shallower result can hide the small shop next door. Only Visit is grouped, because it searches
+// ten types, most of them scarce; every other category keeps one request per type. Parks are kept
+// apart because they are plentiful and would push museums and attractions off a shared page.
+//
+// The legacy API takes a single type per request and keeps using GetPlaceTypes.
+func GetPlaceTypeGroups(placeCat PlaceCategory) [][]LocationType {
+	if placeCat == PlaceCategoryVisit {
+		return [][]LocationType{
+			{LocationTypePark},
+			{LocationTypeGallery, LocationTypeMuseum, LocationTypeTouristAttraction},
+			// Venues a search circle holds only a few of.
+			{LocationTypeAmusementPark, LocationTypeMovieTheater, LocationTypeBowlingAlley,
+				LocationTypeZoo, LocationTypeAquarium, LocationTypeStadium},
+		}
+	}
+	placeTypes := GetPlaceTypes(placeCat)
+	groups := make([][]LocationType, len(placeTypes))
+	for i, placeType := range placeTypes {
+		groups[i] = []LocationType{placeType}
+	}
+	return groups
+}
+
 // AllPlaceCategories enumerates every place category. It is the single source of truth for
 // "what categories exist": ParsePlaceCategory validates against it, and callers that must touch
 // every category's geo bucket (e.g. deleting a place that may be filed under several) iterate

@@ -95,3 +95,52 @@ func TestSearchedTypesAreTableATypes(t *testing.T) {
 		t.Errorf("searched types = %d, verified set = %d: keep the two in step", searched, len(verifiedTableA))
 	}
 }
+
+// Grouping decides how many calls a search makes, never what it covers: the groups of
+// a category hold exactly the types GetPlaceTypes lists, each once.
+func TestPlaceTypeGroupsCoverEverySearchedTypeOnce(t *testing.T) {
+	for _, category := range AllPlaceCategories {
+		grouped := make(map[LocationType]int)
+		for _, group := range GetPlaceTypeGroups(category) {
+			if len(group) == 0 {
+				t.Errorf("%s has an empty group, which would search every type", category)
+			}
+			for _, locationType := range group {
+				grouped[locationType]++
+			}
+		}
+		searched := GetPlaceTypes(category)
+		for _, locationType := range searched {
+			if grouped[locationType] != 1 {
+				t.Errorf("%s: %q is in %d groups, want 1", category, locationType, grouped[locationType])
+			}
+		}
+		if len(grouped) != len(searched) {
+			t.Errorf("%s groups %d types, GetPlaceTypes lists %d", category, len(grouped), len(searched))
+		}
+	}
+}
+
+// OfferBee asks for every category at once, so the total is what one scan of a new area
+// costs. Google gives 1,000 of these calls a month free; raising this number is a spend
+// decision, not a detail.
+func TestPlaceTypeGroupsBoundTheCostOfAScan(t *testing.T) {
+	calls := 0
+	for _, category := range AllPlaceCategories {
+		calls += len(GetPlaceTypeGroups(category))
+	}
+	if calls != 17 {
+		t.Errorf("a scan of every category makes %d Nearby Search calls, want 17", calls)
+	}
+}
+
+// A shared request returns 20 places for all its types, so only Visit trades depth for
+// cost. The categories people shop and eat in keep a full page per type.
+func TestOnlyVisitSharesRequestsBetweenTypes(t *testing.T) {
+	for _, category := range AllPlaceCategories {
+		shared := len(GetPlaceTypeGroups(category)) < len(GetPlaceTypes(category))
+		if shared != (category == PlaceCategoryVisit) {
+			t.Errorf("%s shares requests between types = %v", category, shared)
+		}
+	}
+}
