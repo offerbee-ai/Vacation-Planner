@@ -86,7 +86,7 @@ func mondayFirstDescriptions() []string {
 	}
 }
 
-func TestPlacesNewNearbySearchIssuesOneRequestPerTypeGroup(t *testing.T) {
+func TestPlacesNewNearbySearchIssuesOneRequestPerSearchedType(t *testing.T) {
 	api := &fakePlacesNewAPI{}
 	client := newPlacesNewClientForTest(api)
 
@@ -96,31 +96,33 @@ func TestPlacesNewNearbySearchIssuesOneRequestPerTypeGroup(t *testing.T) {
 
 	var searched []string
 	for _, req := range api.requests {
-		group := strings.Join(req.IncludedTypes, "+")
-		searched = append(searched, group)
+		if len(req.IncludedTypes) != 1 {
+			t.Fatalf("IncludedTypes = %v, want exactly one type per request", req.IncludedTypes)
+		}
+		searched = append(searched, req.IncludedTypes[0])
 		if req.MaxResultCount != 20 {
-			t.Errorf("%s: MaxResultCount = %d, want 20", group, req.MaxResultCount)
+			t.Errorf("%s: MaxResultCount = %d, want 20", req.IncludedTypes[0], req.MaxResultCount)
 		}
 		if req.RankPreference != "POPULARITY" {
-			t.Errorf("%s: RankPreference = %q, want POPULARITY", group, req.RankPreference)
+			t.Errorf("%s: RankPreference = %q, want POPULARITY", req.IncludedTypes[0], req.RankPreference)
 		}
 		if req.LanguageCode != "en" {
-			t.Errorf("%s: LanguageCode = %q, want en", group, req.LanguageCode)
+			t.Errorf("%s: LanguageCode = %q, want en", req.IncludedTypes[0], req.LanguageCode)
 		}
 		if req.RadiusMeters != 8000 {
-			t.Errorf("%s: RadiusMeters = %v, want 8000", group, req.RadiusMeters)
+			t.Errorf("%s: RadiusMeters = %v, want 8000", req.IncludedTypes[0], req.RadiusMeters)
 		}
 		if req.Center != (placesnew.LatLng{Latitude: 37.7879, Longitude: -122.4075}) {
-			t.Errorf("%s: Center = %+v", group, req.Center)
+			t.Errorf("%s: Center = %+v", req.IncludedTypes[0], req.Center)
 		}
 		if !reflect.DeepEqual(req.FieldMask, PlacesNewNearbyFieldMask) {
-			t.Errorf("%s: FieldMask = %v, want PlacesNewNearbyFieldMask", group, req.FieldMask)
+			t.Errorf("%s: FieldMask = %v, want PlacesNewNearbyFieldMask", req.IncludedTypes[0], req.FieldMask)
 		}
 	}
 	sort.Strings(searched)
-	want := []string{"bar+meal_takeaway", "cafe+bakery", "restaurant"}
+	want := []string{"bakery", "bar", "cafe", "meal_takeaway", "restaurant"}
 	if !reflect.DeepEqual(searched, want) {
-		t.Errorf("searched groups = %v, want %v", searched, want)
+		t.Errorf("searched types = %v, want %v", searched, want)
 	}
 }
 
@@ -206,7 +208,7 @@ func TestPlacesNewNearbySearchDedupesAcrossTypes(t *testing.T) {
 	if err != nil {
 		t.Fatalf("NearbySearch: %v", err)
 	}
-	// The cafe group comes before restaurant, so the shared place keeps
+	// GetPlaceTypes(Eatery) lists cafe before restaurant, so the shared place keeps
 	// its position from the cafe response.
 	if got := placeIDs(places); !reflect.DeepEqual(got, []string{"shared", "only-restaurant"}) {
 		t.Errorf("place IDs = %v, want [shared only-restaurant]", got)
@@ -562,9 +564,9 @@ func wellnessRequest(minNumResults uint) *PlaceSearchRequest {
 	}
 }
 
-// Each request returns at most one page of 20 and the API cannot page. In an area
-// with 40 gyms and few spas or pharmacies, a request for 40 gets 20 gyms: the spare
-// room in the pharmacy page is no use to the gyms. The legacy client can
+// Each searched type returns at most one page of 20 and the API cannot page. In an
+// area with 40 gyms and few spas or pharmacies, a request for 40 gets 20 gyms: the
+// spare room in the other types' pages is no use to the gyms. The legacy client can
 // fetch the next page of gyms, so the search is handed to it. The caller would
 // otherwise stamp the short answer fresh and hide the rest for the refresh window.
 func TestPlacesNewNearbySearchAsksForPagingWhenAFullPageLeavesTheRequestShort(t *testing.T) {
@@ -586,26 +588,7 @@ func TestPlacesNewNearbySearchAsksForPagingWhenAFullPageLeavesTheRequestShort(t 
 
 // With no full page the API has returned everything in range. Paging would find
 // nothing more, so the short answer is the answer.
-func TestPlacesNewNearbySearchAnswersShortWhenNoGroupFilledItsPage(t *testing.T) {
-	api := &fakePlacesNewAPI{results: map[string][]placesnew.Place{
-		"gym":      apiPlaces("gym", "gym", placesNewMaxResultCount-4),
-		"spa":      apiPlaces("spa", "spa", 3),
-		"pharmacy": apiPlaces("pharmacy", "pharmacy", 2),
-	}}
-	client := newPlacesNewClientForTest(api)
-
-	places, err := client.NearbySearch(context.Background(), wellnessRequest(40))
-	if err != nil {
-		t.Fatalf("NearbySearch: %v", err)
-	}
-	if len(places) != placesNewMaxResultCount-4+3+2 {
-		t.Errorf("returned %d places, want all %d found", len(places), placesNewMaxResultCount-4+3+2)
-	}
-}
-
-// Types that share a request share its page: 19 gyms and 3 spas fill one page of 20
-// between them, so two of those places are missing and only paging can find them.
-func TestPlacesNewNearbySearchAsksForPagingWhenAGroupFillsItsPageTogether(t *testing.T) {
+func TestPlacesNewNearbySearchAnswersShortWhenNoTypeFilledItsPage(t *testing.T) {
 	api := &fakePlacesNewAPI{results: map[string][]placesnew.Place{
 		"gym":      apiPlaces("gym", "gym", placesNewMaxResultCount-1),
 		"spa":      apiPlaces("spa", "spa", 3),
@@ -613,13 +596,60 @@ func TestPlacesNewNearbySearchAsksForPagingWhenAGroupFillsItsPageTogether(t *tes
 	}}
 	client := newPlacesNewClientForTest(api)
 
-	if _, err := client.NearbySearch(context.Background(), wellnessRequest(40)); !errors.Is(err, ErrPlacesNewNeedsPaging) {
+	places, err := client.NearbySearch(context.Background(), wellnessRequest(40))
+	if err != nil {
+		t.Fatalf("NearbySearch: %v", err)
+	}
+	if len(places) != placesNewMaxResultCount-1+3+2 {
+		t.Errorf("returned %d places, want all %d found", len(places), placesNewMaxResultCount-1+3+2)
+	}
+}
+
+func visitRequest(minNumResults uint) *PlaceSearchRequest {
+	return &PlaceSearchRequest{PlaceCat: POI.PlaceCategoryVisit, Radius: 8000, MinNumResults: minNumResults}
+}
+
+// Google bills per request, so a Visit search names several types in each.
+func TestPlacesNewNearbySearchGroupsVisitTypes(t *testing.T) {
+	api := &fakePlacesNewAPI{}
+	client := newPlacesNewClientForTest(api)
+
+	if _, err := client.NearbySearch(context.Background(), visitRequest(20)); err != nil {
+		t.Fatalf("NearbySearch: %v", err)
+	}
+
+	var searched []string
+	for _, req := range api.requests {
+		searched = append(searched, strings.Join(req.IncludedTypes, "+"))
+	}
+	sort.Strings(searched)
+	want := []string{
+		"amusement_park+movie_theater+bowling_alley+zoo+aquarium+stadium",
+		"art_gallery+museum+tourist_attraction",
+		"park",
+	}
+	if !reflect.DeepEqual(searched, want) {
+		t.Errorf("searched %v, want %v", searched, want)
+	}
+}
+
+// Types that share a request share its page: 19 museums and 3 galleries fill one page
+// of 20 between them, so two of those places are missing and only paging can find them.
+func TestPlacesNewNearbySearchAsksForPagingWhenAGroupFillsItsPageTogether(t *testing.T) {
+	api := &fakePlacesNewAPI{results: map[string][]placesnew.Place{
+		"museum":      apiPlaces("museum", "museum", placesNewMaxResultCount-1),
+		"art_gallery": apiPlaces("gallery", "art_gallery", 3),
+		"park":        apiPlaces("park", "park", 2),
+	}}
+	client := newPlacesNewClientForTest(api)
+
+	if _, err := client.NearbySearch(context.Background(), visitRequest(40)); !errors.Is(err, ErrPlacesNewNeedsPaging) {
 		t.Fatalf("err = %v, want ErrPlacesNewNeedsPaging", err)
 	}
 
 	// OfferBee asks for 20 per category, which any full page meets, so its searches
 	// are answered from the grouped request and never pay for a legacy search.
-	if _, err := client.NearbySearch(context.Background(), wellnessRequest(20)); err != nil {
+	if _, err := client.NearbySearch(context.Background(), visitRequest(20)); err != nil {
 		t.Fatalf("a request for 20: %v, want it answered without paging", err)
 	}
 }
@@ -627,7 +657,8 @@ func TestPlacesNewNearbySearchAsksForPagingWhenAGroupFillsItsPageTogether(t *tes
 func TestPlacesNewNearbySearchAnswersWhenFullPagesMeetTheMinimum(t *testing.T) {
 	api := &fakePlacesNewAPI{results: map[string][]placesnew.Place{
 		"gym":      apiPlaces("gym", "gym", placesNewMaxResultCount),
-		"pharmacy": apiPlaces("pharmacy", "pharmacy", placesNewMaxResultCount),
+		"spa":      apiPlaces("spa", "spa", placesNewMaxResultCount),
+		"pharmacy": apiPlaces("pharmacy", "pharmacy", 2),
 	}}
 	client := newPlacesNewClientForTest(api)
 
@@ -635,8 +666,8 @@ func TestPlacesNewNearbySearchAnswersWhenFullPagesMeetTheMinimum(t *testing.T) {
 	if err != nil {
 		t.Fatalf("NearbySearch: %v", err)
 	}
-	if len(places) != 2*placesNewMaxResultCount {
-		t.Errorf("returned %d places, want %d", len(places), 2*placesNewMaxResultCount)
+	if len(places) != 2*placesNewMaxResultCount+2 {
+		t.Errorf("returned %d places, want %d", len(places), 2*placesNewMaxResultCount+2)
 	}
 }
 

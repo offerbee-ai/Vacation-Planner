@@ -129,7 +129,18 @@ func TestPlaceTypeGroupsBoundTheCostOfAScan(t *testing.T) {
 	for _, category := range AllPlaceCategories {
 		calls += len(GetPlaceTypeGroups(category))
 	}
-	if calls != 11 {
-		t.Errorf("a scan of every category makes %d Nearby Search calls, want 11", calls)
+	if calls != 17 {
+		t.Errorf("a scan of every category makes %d Nearby Search calls, want 17", calls)
+	}
+}
+
+// A shared request returns 20 places for all its types, so only Visit trades depth for
+// cost. The categories people shop and eat in keep a full page per type.
+func TestOnlyVisitSharesRequestsBetweenTypes(t *testing.T) {
+	for _, category := range AllPlaceCategories {
+		shared := len(GetPlaceTypeGroups(category)) < len(GetPlaceTypes(category))
+		if shared != (category == PlaceCategoryVisit) {
+			t.Errorf("%s shares requests between types = %v", category, shared)
+		}
 	}
 }

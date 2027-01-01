@@ -233,41 +233,28 @@ func GetPlaceTypes(placeCat PlaceCategory) (placeTypes []LocationType) {
 // grouping changes how many calls a search makes, never which types it covers.
 //
 // The price of a group is coverage: one request returns at most 20 places however many types it
-// names, ranked by popularity across all of them. So a type that alone fills a page in a busy
-// area and that people look for by itself (restaurant, supermarket, store, lodging, pharmacy)
-// keeps its own request, and only types that are scarce or near-duplicates share one.
+// names, ranked by popularity across all of them. Callers keep the places nearest the user, so a
+// shallower result can hide the small shop next door. Only Visit is grouped, because it searches
+// ten types, most of them scarce; every other category keeps one request per type. Parks are kept
+// apart because they are plentiful and would push museums and attractions off a shared page.
 //
 // The legacy API takes a single type per request and keeps using GetPlaceTypes.
 func GetPlaceTypeGroups(placeCat PlaceCategory) [][]LocationType {
-	switch placeCat {
-	case PlaceCategoryVisit:
+	if placeCat == PlaceCategoryVisit {
 		return [][]LocationType{
-			{LocationTypePark, LocationTypeGallery, LocationTypeMuseum, LocationTypeTouristAttraction},
+			{LocationTypePark},
+			{LocationTypeGallery, LocationTypeMuseum, LocationTypeTouristAttraction},
 			// Venues a search circle holds only a few of.
 			{LocationTypeAmusementPark, LocationTypeMovieTheater, LocationTypeBowlingAlley,
 				LocationTypeZoo, LocationTypeAquarium, LocationTypeStadium},
 		}
-	case PlaceCategoryEatery:
-		return [][]LocationType{
-			{LocationTypeCafe, LocationTypeBakery},
-			{LocationTypeRestaurant},
-			{LocationTypeBar, LocationTypeMealTakeaway},
-		}
-	case PlaceCategoryShopping:
-		return [][]LocationType{
-			{LocationTypeShoppingMall, LocationTypeDepartmentStore, LocationTypeClothingStore},
-			{LocationTypeSupermarket},
-			{LocationTypeStore},
-		}
-	case PlaceCategoryLodging:
-		return [][]LocationType{{LocationTypeLodging}}
-	case PlaceCategoryWellness:
-		return [][]LocationType{
-			{LocationTypeGym, LocationTypeSpa},
-			{LocationTypePharmacy},
-		}
 	}
-	return nil
+	placeTypes := GetPlaceTypes(placeCat)
+	groups := make([][]LocationType, len(placeTypes))
+	for i, placeType := range placeTypes {
+		groups[i] = []LocationType{placeType}
+	}
+	return groups
 }
 
 // AllPlaceCategories enumerates every place category. It is the single source of truth for
